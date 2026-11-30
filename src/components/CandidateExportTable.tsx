@@ -35,6 +35,8 @@ export type CandidateExportRow = {
   decidedAt?: string | null;
   candidate: { full_name: string; email: string } | null;
   assessments: { title: string } | null;
+  // Batch 34: shown as "Attempt 2" when the person has taken this test before.
+  attemptNo?: number;
 };
 
 export function CandidateExportTable({
@@ -117,7 +119,16 @@ export function CandidateExportTable({
         </div>
       ),
     },
-    { key: "assessment", label: t.col.test, render: (r) => <span className="text-muted">{r.assessments?.title}</span> },
+    {
+      key: "assessment",
+      label: t.col.test,
+      render: (r) => (
+        <span className="text-muted">
+          {r.assessments?.title}
+          {(r.attemptNo ?? 1) > 1 && <span className="block text-xs font-semibold text-foreground">{t.attemptN.replace("{n}", String(r.attemptNo))}</span>}
+        </span>
+      ),
+    },
     {
       key: "status",
       label: t.col.status,

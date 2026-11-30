@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { canReleaseResult, candidateReportReady, isReleaseOutcome, releaseOutcome, releaseOutcomeMessage } from "./result-release";
+import { canReleaseResult, candidateReportReady, isMailErrorCode, isReleaseOutcome, mailErrorCode, releaseOutcome, releaseOutcomeMessage } from "./result-release";
 import { en } from "@/i18n/en";
 import { az } from "@/i18n/az";
 import { ru } from "@/i18n/ru";
@@ -56,5 +56,23 @@ describe("release outcome", () => {
 
   it("uses the agreed candidate wording before release", () => {
     expect(en.candidate.detail.pdfPending).toBe("Your full report will be available here once HR releases it.");
+  });
+});
+
+describe("mail error codes (Batch 34: no address in the URL)", () => {
+  it("turns mail-server text into a short code", () => {
+    expect(mailErrorCode("the candidate has no email address")).toBe("no_address");
+    expect(mailErrorCode("connect ECONNREFUSED 10.0.0.1:587")).toBe("connection");
+    expect(mailErrorCode("Invalid login: 535 5.7.3 Authentication unsuccessful")).toBe("auth");
+    expect(mailErrorCode("550 5.1.1 <aysel@example.az>: Recipient address rejected")).toBe("rejected");
+    expect(mailErrorCode("something odd")).toBe("other");
+  });
+
+  it("codes never carry the address", () => {
+    for (const raw of ["550 <a@b.az> rejected", "boom a@b.az", "auth failed for a@b.az"]) {
+      expect(mailErrorCode(raw)).not.toContain("@");
+      expect(isMailErrorCode(mailErrorCode(raw))).toBe(true);
+    }
+    expect(isMailErrorCode("aysel@example.az")).toBe(false);
   });
 });

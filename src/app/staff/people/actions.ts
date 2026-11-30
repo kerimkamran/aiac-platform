@@ -4,6 +4,7 @@ import { createClient } from "@/lib/supabase/server";
 import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
 import { assignAssessment, provisionAccount, sendInvite } from "@/lib/invite";
+import { describeAssignResult, type AssignTone } from "@/lib/attempts";
 import { STAFF_ROLES as ALL_STAFF_ROLES } from "@/lib/authz";
 import { decodeCsvBytes, parseCsv } from "@/lib/csv";
 import { deadlineFromDate } from "@/lib/deadline";
@@ -45,7 +46,9 @@ export async function addCandidate(formData: FormData) {
   const assessmentId = String(formData.get("assessment_id") || "").trim() || null;
   // The invite page is open to every staff role; People is for admins only.
   const base = String(formData.get("return_to") || "") === "invite" ? "/staff/invite" : "/staff/people";
-  const to = (kind: "error" | "added", message: string) => `${base}?${kind}=${encodeURIComponent(message)}`;
+  const to = (kind: "error" | "added" | "warning", message: string, finished?: string | null) =>
+    `${base}?${kind}=${encodeURIComponent(message)}${finished ? `&finished=${encodeURIComponent(finished)}` : ""}`;
+  const toneKind = (tone: AssignTone) => (tone === "good" ? "added" : tone === "warning" ? "warning" : "error");
 
   if (!email || !fullName) redirect(to("error", "Name and email are required."));
   if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) redirect(to("error", "That email address doesn't look right."));
@@ -70,34 +73,42 @@ export async function addCandidate(formData: FormData) {
   // Somebody who already has an account is named, never silently skipped.
   if (!account.created) {
     const { data: existing } = await supabase.from("profiles").select("full_name, role").eq("id", account.id).maybeSingle();
-    const who = existing?.full_name || email;
+    // The name, not the address: this message travels in the URL.
+    const who = existing?.full_name || fullName;
     if (existing && existing.role !== "candidate") {
       redirect(to("error", `${who} already has a staff account with this email.`));
     }
     if (!assessmentId) {
       redirect(to("error", `${who} already has an account. Choose an assessment to add it to their account.`));
     }
-    const added = await assignAssessment(supabase, { candidateId: account.id, assessmentId: assessmentId!, dueAt, title: assessmentTitle });
+    // Batch 34 (U7): open attempt -> sent again; finished -> nothing sent,
+    // amber, with a link to the result and "Start a new attempt".
+    const r = await assignAssessment(supabase, {
+      candidateId: account.id,
+      assessmentId: assessmentId!,
+      dueAt,
+      title: assessmentTitle,
+      setPasswordIfNeverSignedIn: true,
+    });
     revalidatePath("/staff/people");
     revalidatePath("/staff/reports/candidates");
-    if (typeof added === "object") redirect(to("error", `${who} already has an account, but the assessment couldn't be added: ${added.error}`));
-    redirect(
-      to(
-        "added",
-        added === "already_assigned"
-          ? `${who} already has an account and this assessment. Nothing was changed.`
-          : `${who} already has an account. The assessment was added to it and they were notified.`
-      )
-    );
+    const said = describeAssignResult(r, who);
+    redirect(to(toneKind(said.tone), said.message, r.outcome === "already_finished" ? r.attemptId : null));
   }
 
-  let assignNote = "";
   if (assessmentId) {
-    const assigned = await assignAssessment(supabase, { candidateId: account.id, assessmentId, dueAt, title: assessmentTitle });
-    if (typeof assigned === "object") {
-      redirect(to("error", `${fullName} was added, but couldn't be assigned the assessment: ${assigned.error}`));
-    }
-    assignNote = " and assigned their assessment";
+    // A new account: the set-password link goes out with the assignment.
+    const r = await assignAssessment(supabase, {
+      candidateId: account.id,
+      assessmentId,
+      dueAt,
+      title: assessmentTitle,
+      setPasswordIfNeverSignedIn: true,
+    });
+    revalidatePath("/staff/people");
+    revalidatePath("/staff/reports/candidates");
+    const said = describeAssignResult(r, fullName, { created: true });
+    redirect(to(toneKind(said.tone), said.message));
   }
 
   const inviteError = await sendInvite(email);
@@ -106,8 +117,8 @@ export async function addCandidate(formData: FormData) {
   revalidatePath("/staff/reports/candidates");
   redirect(
     inviteError
-      ? to("error", `${fullName} was added${assignNote}, but the invite email didn't go out. ${inviteError}`)
-      : to("added", `${fullName} was added${assignNote} and invited by email.`)
+      ? to("error", `${fullName} was added, but the invite email didn't go out. ${inviteError}`)
+      : to("added", `${fullName} was added and invited by email.`)
   );
 }
 
@@ -334,8 +345,11 @@ export async function bulkPeopleAction(formData: FormData) {
 
   let succeeded = 0;
   const failures: string[] = [];
+  // Bulk assign (Batch 34, U7): what really happened to each person.
+  const assignTally = { sent: 0, resent: 0, inAppOnly: 0, finished: 0 };
+  const finishedIds: string[] = [];
   const { data: whoRows } = await supabase.from("profiles").select("id, full_name, email").in("id", userIds);
-  const whoById = new Map((whoRows || []).map((r) => [r.id as string, (r.full_name as string) || (r.email as string) || "someone"]));
+  const whoById = new Map((whoRows || []).map((r) => [r.id as string, (r.full_name as string) || "someone"]));
 
   for (const id of userIds) {
     try {
@@ -358,9 +372,22 @@ export async function bulkPeopleAction(formData: FormData) {
         const inviteError = await sendInvite(row.email);
         if (inviteError) throw new Error(inviteError);
       } else if (action === "assign_assessment") {
-        const result = await assignAssessment(supabase, { candidateId: id, assessmentId: bulkAssessmentId, title: assessmentTitle });
-        if (typeof result === "object") throw new Error(result.error);
-        // "already_assigned" counts as done, and nobody is notified twice.
+        const r = await assignAssessment(supabase, {
+          candidateId: id,
+          assessmentId: bulkAssessmentId,
+          title: assessmentTitle,
+          setPasswordIfNeverSignedIn: true,
+        });
+        const said = describeAssignResult(r, whoById.get(id) ?? "Someone");
+        if (said.tone === "critical") throw new Error(said.message);
+        if (r.outcome === "already_finished") {
+          assignTally.finished++;
+          if (r.attemptId) finishedIds.push(r.attemptId);
+          continue;
+        }
+        if (said.tone === "warning") assignTally.inAppOnly++;
+        else if (r.outcome === "resent") assignTally.resent++;
+        else assignTally.sent++;
       }
       succeeded++;
     } catch (e) {
@@ -382,6 +409,22 @@ export async function bulkPeopleAction(formData: FormData) {
           : action === "assign_assessment"
             ? `assigned "${assessmentTitle}"`
             : "re-invited";
+
+  if (action === "assign_assessment") {
+    revalidatePath("/staff/reports/candidates");
+    // Green only when every email really went out; amber when something was
+    // not sent (already finished, or in-app notice only); red on any failure.
+    const parts = [
+      assignTally.sent ? `${assignTally.sent} sent` : "",
+      assignTally.resent ? `${assignTally.resent} still open, sent again` : "",
+      assignTally.inAppOnly ? `${assignTally.inAppOnly} in-app notice only (email is not set up or no email went out)` : "",
+      assignTally.finished ? `${assignTally.finished} already finished, nothing sent` : "",
+      failed ? `${failed} failed: ${failures.slice(0, 5).join("; ")}${failures.length > 5 ? "…" : ""}` : "",
+    ].filter(Boolean);
+    const kind = failed ? "error" : assignTally.finished || assignTally.inAppOnly ? "warning" : "added";
+    const finished = finishedIds.length ? `&finished=${encodeURIComponent(finishedIds.slice(0, 20).join(","))}` : "";
+    redirect(`/staff/people?${kind}=` + encodeURIComponent(`"${assessmentTitle}": ${parts.join(", ")}.`) + finished);
+  }
 
   const summary =
     failed === 0

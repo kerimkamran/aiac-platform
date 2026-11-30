@@ -40,7 +40,20 @@ export default async function TakeAssessmentPage({ params }: { params: Promise<{
     .single();
 
   if (!ca || ca.candidate_id !== user.id) redirect("/candidate");
-  if (["submitted", "scored", "reviewed"].includes(ca.status)) redirect("/candidate/assessments");
+  if (["submitted", "scored", "reviewed"].includes(ca.status)) {
+    // Batch 34 (U7): an old link to a finished attempt opens the new, open
+    // attempt at the same test, if there is one.
+    const { data: open } = await supabase
+      .from("candidate_assessments")
+      .select("id")
+      .eq("assessment_id", ca.assessment_id)
+      .eq("candidate_id", user.id)
+      .in("status", ["invited", "in_progress"])
+      .order("invited_at", { ascending: false })
+      .limit(1);
+    const openId = (open || [])[0]?.id as string | undefined;
+    redirect(openId ? `/candidate/assessments/${openId}` : "/candidate/assessments");
+  }
 
   const metaEarly = ca.assessments as unknown as { title: string; description: string; time_limit_minutes: number };
 

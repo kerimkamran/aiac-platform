@@ -326,6 +326,7 @@ export const en = {
       ],
     },
     tests: {
+      attemptN: "Attempt {n}",
       title: "My tests",
       subtitle: "What you still need to do, and what you have finished.",
       emptyTitle: "No tests yet",
@@ -342,6 +343,7 @@ export const en = {
       minutes: "{n} minutes",
     },
     results: {
+      attemptN: "Attempt {n}",
       title: "My results",
       subtitle: "Results unlock once a person has reviewed your answers and confirmed your scores.",
       emptyTitle: "No results yet",
@@ -739,6 +741,21 @@ export const en = {
       releasedInAppOnly: "Released. In-app notice only: email is not set up (SMTP).",
       releasedEmailFailed: "Released, but the email failed: {error}",
       releasedNoticeFailed: "The in-app notice also failed: {error}",
+      // Batch 34: email failure reasons (no raw server text in the URL) and attempts.
+      mailReasons: {
+        no_address: "the candidate has no email address",
+        connection: "the mail server could not be reached",
+        auth: "the mail server refused the sign-in",
+        rejected: "the mail server refused the address",
+        other: "the mail server returned an error (details in the audit log)",
+      },
+      attemptN: "Attempt {n}",
+      otherAttempts: "Other attempts at this test",
+      openAttemptExists: "Attempt {n} is still open, so a new one cannot be started yet.",
+      newAttempt: "Start a new attempt",
+      newAttemptBody: "This sends the test to {name} again as attempt {n}. This result stays in their history and does not change.",
+      newAttemptDeadline: "Deadline (optional)",
+      newAttemptConfirm: "Yes, start attempt {n}",
       pdfFailed: "The PDF could not be made. Please try again; if it keeps failing, tell the system admin.",
       skipNext: "Skip to next candidate: {name}",
       skipFallback: "waiting",
@@ -796,6 +813,7 @@ export const en = {
       peerAvg: "Peer avg",
     },
     candidates: {
+      attemptN: "Attempt {n}",
       title: "Candidates",
       subtitle: "Everyone who has been invited to a test, with their status, score and what is waiting for a person.",
       filters: { all: "All", invited: "Invited", inProgress: "In progress", submitted: "Submitted", toReview: "To review", reviewed: "Reviewed" },

@@ -9,6 +9,7 @@ import { buildCandidateAssessmentQuery } from "@/lib/candidate-filters";
 import { DataTablePagination } from "@/components/DataTable";
 import { getT } from "@/i18n/server";
 import { flagTotal } from "@/lib/integrity";
+import { attemptNumbersFor } from "@/lib/attempt-numbers";
 
 const TOAST_SPECS: ToastSpec[] = [
   { param: "error", variant: "error" },
@@ -103,6 +104,9 @@ export default async function StaffCandidatesPage({
   const latestDecision = new Map<string, { by: string; at: string }>();
   // Live integrity flags per attempt (Batch 31): camera off, screen left...
   const integrityCount = new Map<string, number>();
+  // Batch 34: attempt numbers, read on their own so the list still works
+  // before migration 0029 has been run.
+  const attemptNoById = await attemptNumbersFor(supabase, list.map((r) => r.id));
   if (list.length > 0) {
     const ids = list.map((r) => r.id);
     const [{ data: flagged }, { data: decisions }, { data: integrity }] = await Promise.all([
@@ -143,6 +147,7 @@ export default async function StaffCandidatesPage({
     candidate: r.candidate ? { full_name: r.candidate.full_name, email: r.candidate.email } : null,
     lastLoginAt: r.candidate?.last_login_at ?? null,
     assessments: r.assessments ? { title: r.assessments.title } : null,
+    attemptNo: attemptNoById.get(r.id) ?? 1,
   }));
 
   return (

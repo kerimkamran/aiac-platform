@@ -11,7 +11,7 @@ import { clampExtra } from "@/lib/exam-time";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { recomputeTotals } from "@/lib/score-attempt";
 import { emailConfigured, pickLang, resultPath, resultReadyEmail, resultReadyNotice, sendEmail } from "@/lib/email";
-import { canReleaseResult, releaseOutcome } from "@/lib/result-release";
+import { canReleaseResult, mailErrorCode, releaseOutcome } from "@/lib/result-release";
 
 export async function submitReview(candidateAssessmentId: string, formData: FormData) {
   await requireRole(...STAFF_ROLES);
@@ -262,6 +262,10 @@ export async function releaseFeedback(candidateAssessmentId: string) {
     }
   }
   const outcome = releaseOutcome({ emailConfigured: configured, emailError });
+  // The full mail-server text can quote the candidate's address: it goes to
+  // the server log and the audit log, and only a short code goes in the URL.
+  const mailCode = emailError ? mailErrorCode(emailError) : null;
+  if (emailError) console.error(`[release] result email for attempt ${candidateAssessmentId} failed (${mailCode}): ${emailError}`);
 
   await logAudit({
     module: "reports",
@@ -272,6 +276,7 @@ export async function releaseFeedback(candidateAssessmentId: string) {
       candidate_assessment_id: candidateAssessmentId,
       email: outcome,
       email_error: emailError,
+      email_error_code: mailCode,
       email_language: lang,
       in_app_notice: noticeError ? "failed" : "sent",
       in_app_error: noticeError,
@@ -280,7 +285,7 @@ export async function releaseFeedback(candidateAssessmentId: string) {
 
   revalidatePath(back);
   const qs = new URLSearchParams({ released: outcome });
-  if (emailError) qs.set("mailError", emailError.slice(0, 300));
+  if (mailCode) qs.set("mailCode", mailCode);
   if (noticeError) qs.set("noticeError", noticeError.slice(0, 300));
   redirect(`${back}?${qs.toString()}#release`);
 }

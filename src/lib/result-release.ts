@@ -59,3 +59,22 @@ export function releaseOutcomeMessage(
         : words.releasedEmailFailed.replace("{error}", emailError || "unknown error");
   return noticeError ? `${main} ${words.releasedNoticeFailed.replace("{error}", noticeError)}` : main;
 }
+
+/**
+ * A short, address-free reason for a failed email, safe to put in a URL
+ * (Batch 34). The full text goes to the server log and the audit log.
+ */
+export type MailErrorCode = "no_address" | "connection" | "auth" | "rejected" | "other";
+
+export function mailErrorCode(raw: string | null | undefined): MailErrorCode {
+  const s = String(raw || "");
+  if (/no email address/i.test(s)) return "no_address";
+  if (/ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENOTFOUND|EHOSTUNREACH|timed? ?out|connect/i.test(s)) return "connection";
+  if (/\b535\b|\b534\b|auth|credentials|login/i.test(s)) return "auth";
+  if (/\b55[0-4]\b|reject|recipient|mailbox|relay/i.test(s)) return "rejected";
+  return "other";
+}
+
+export function isMailErrorCode(v: string | null | undefined): v is MailErrorCode {
+  return v === "no_address" || v === "connection" || v === "auth" || v === "rejected" || v === "other";
+}

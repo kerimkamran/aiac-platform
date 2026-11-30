@@ -53,6 +53,10 @@ type Copy = {
   resultBody: (name: string, t: string) => string;
   resultNotice: string;
   resultButton: string;
+  // In-app notice for a new or re-sent test (Batch 34).
+  noticeNewTitle: (t: string) => string;
+  noticeAgainTitle: (t: string) => string;
+  noticeBody: string;
   button: string;
   footer: string;
 };
@@ -67,6 +71,9 @@ const COPY: Record<Lang, Copy> = {
     resultBody: (n, t) => `Hello ${n}, your result for "${t}" is ready. You can see it in Vantage using the secure link below; you will be asked to sign in.`,
     resultNotice: "Your result is ready. Open it to see your competency results.",
     resultButton: "See your result",
+    noticeNewTitle: (t) => `New assessment: ${t}`,
+    noticeAgainTitle: (t) => `Your assessment is waiting: ${t}`,
+    noticeBody: "Open My tests to start.",
     button: "Open Vantage",
     footer: "Sent by Vantage, Azerconnect Group. If this is not for you, you can ignore it.",
   },
@@ -79,6 +86,9 @@ const COPY: Record<Lang, Copy> = {
     resultBody: (n, t) => `Salam ${n}, "${t}" üzrə nəticəniz hazırdır. Onu aşağıdakı təhlükəsiz keçidlə Vantage-də görə bilərsiniz; sizdən daxil olmaq istəniləcək.`,
     resultNotice: "Nəticəniz hazırdır. Səriştələr üzrə nəticələrinizi görmək üçün açın.",
     resultButton: "Nəticəyə baxın",
+    noticeNewTitle: (t) => `Yeni qiymətləndirmə: ${t}`,
+    noticeAgainTitle: (t) => `Qiymətləndirməniz sizi gözləyir: ${t}`,
+    noticeBody: "Başlamaq üçün \"Testlərim\" bölməsini açın.",
     button: "Vantage-i açın",
     footer: "Azerconnect Group-un Vantage platformasından göndərilib. Bu məktub sizə aid deyilsə, nəzərə almayın.",
   },
@@ -91,6 +101,9 @@ const COPY: Record<Lang, Copy> = {
     resultBody: (n, t) => `Здравствуйте, ${n}! Ваш результат по оценке «${t}» готов. Его можно посмотреть в Vantage по защищённой ссылке ниже; потребуется войти в систему.`,
     resultNotice: "Ваш результат готов. Откройте его, чтобы увидеть результаты по компетенциям.",
     resultButton: "Посмотреть результат",
+    noticeNewTitle: (t) => `Новая оценка: ${t}`,
+    noticeAgainTitle: (t) => `Ваша оценка ждёт вас: ${t}`,
+    noticeBody: "Откройте раздел «Мои тесты», чтобы начать.",
     button: "Открыть Vantage",
     footer: "Отправлено платформой Vantage, Azerconnect Group. Если письмо не для вас, просто проигнорируйте его.",
   },
@@ -133,4 +146,10 @@ export function resultReadyEmail(p: { lang: Lang; name: string; title: string; i
 export function resultReadyNotice(p: { lang: Lang; title: string }) {
   const c = COPY[p.lang];
   return { title: c.resultSubject(p.title), body: c.resultNotice };
+}
+
+/** In-app notice for a test that was sent (or sent again), in the test's language. */
+export function assignmentNotice(p: { lang: Lang; title: string; again: boolean }) {
+  const c = COPY[p.lang];
+  return { title: p.again ? c.noticeAgainTitle(p.title) : c.noticeNewTitle(p.title), body: c.noticeBody };
 }

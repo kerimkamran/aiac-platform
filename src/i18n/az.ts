@@ -325,6 +325,7 @@ export const az: Dict = {
       ],
     },
     tests: {
+      attemptN: "Cəhd {n}",
       title: "Testlərim",
       subtitle: "Hələ görməli olduğunuz və tamamladığınız işlər.",
       emptyTitle: "Hələ test yoxdur",
@@ -341,6 +342,7 @@ export const az: Dict = {
       minutes: "{n} dəqiqə",
     },
     results: {
+      attemptN: "Cəhd {n}",
       title: "Nəticələrim",
       subtitle: "Nəticələr, bir insan cavablarınızı nəzərdən keçirib ballarınızı təsdiq etdikdən sonra açılır.",
       emptyTitle: "Hələ nəticə yoxdur",
@@ -738,6 +740,21 @@ export const az: Dict = {
       releasedInAppOnly: "Paylaşıldı. Yalnız tətbiqdaxili bildiriş: e-poçt qurulmayıb (SMTP).",
       releasedEmailFailed: "Paylaşıldı, lakin məktub göndərilmədi: {error}",
       releasedNoticeFailed: "Tətbiqdaxili bildiriş də göndərilmədi: {error}",
+      // Batch 34: e-poçt xətasının səbəbləri və cəhdlər.
+      mailReasons: {
+        no_address: "namizədin e-poçt ünvanı yoxdur",
+        connection: "poçt serverinə qoşulmaq mümkün olmadı",
+        auth: "poçt serveri girişi qəbul etmədi",
+        rejected: "poçt serveri ünvanı qəbul etmədi",
+        other: "poçt serveri xəta qaytardı (təfərrüatlar audit jurnalındadır)",
+      },
+      attemptN: "Cəhd {n}",
+      otherAttempts: "Bu test üzrə digər cəhdlər",
+      openAttemptExists: "Cəhd {n} hələ açıqdır, ona görə yeni cəhdi hələ başlatmaq olmaz.",
+      newAttempt: "Yeni cəhd başlat",
+      newAttemptBody: "Test {name} üçün {n} nömrəli cəhd kimi yenidən göndəriləcək. Bu nəticə onun tarixçəsində qalır və dəyişmir.",
+      newAttemptDeadline: "Son tarix (istəyə bağlı)",
+      newAttemptConfirm: "Bəli, başlat (cəhd {n})",
       pdfFailed: "PDF hazırlana bilmədi. Yenidən cəhd edin; problem davam edərsə, sistem adminə bildirin.",
       skipNext: "Növbəti namizədə keç: {name}",
       skipFallback: "gözləyir",
@@ -795,6 +812,7 @@ export const az: Dict = {
       peerAvg: "Orta nəticə",
     },
     candidates: {
+      attemptN: "Cəhd {n}",
       title: "Namizədlər",
       subtitle: "Testə dəvət olunan hər kəs: statusu, balı və bir şəxsin baxmalı olduğu işlər.",
       filters: { all: "Hamısı", invited: "Dəvət olunub", inProgress: "Davam edir", submitted: "Təhvil verilib", toReview: "Yoxlanılacaq", reviewed: "Yoxlanılıb" },

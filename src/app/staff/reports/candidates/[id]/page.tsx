@@ -2,7 +2,9 @@ import { createClient } from "@/lib/supabase/server";
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import { submitReview, deleteProctoringRecording, requestManagerSignoff, releaseFeedback, setExtraTime, setDeadline, reviewAnswer, getIntegrityEvents } from "./actions";
-import { canReleaseResult, isReleaseOutcome, releaseOutcomeMessage } from "@/lib/result-release";
+import { canReleaseResult, isMailErrorCode, isReleaseOutcome, releaseOutcomeMessage } from "@/lib/result-release";
+import { attemptNumber, isFinishedStatus, isOpenStatus, nextAttemptNo, sortAttempts, type AttemptRow } from "@/lib/attempts";
+import { startNewAttemptForm } from "@/app/staff/attempts/actions";
 import { ToastFromParams, type ToastSpec } from "@/components/Toaster";
 import { IntegrityPanel } from "@/components/IntegrityPanel";
 import { ExtraTimeCard } from "@/components/ExtraTimeCard";
@@ -29,6 +31,7 @@ const LOCALE = { en: "en-GB", az: "az-Latn-AZ", ru: "ru-RU" } as const;
 const TOAST_SPECS: ToastSpec[] = [
   { param: "error", variant: "error" },
   { param: "added", variant: "success" },
+  { param: "warning", variant: "warning" },
 ];
 
 export default async function CandidateReviewPage({
@@ -36,10 +39,10 @@ export default async function CandidateReviewPage({
   searchParams,
 }: {
   params: Promise<{ id: string }>;
-  searchParams: Promise<{ decided?: string; released?: string; mailError?: string; noticeError?: string; conflictBy?: string; conflictAs?: string; conflictDecision?: string; conflictComment?: string }>;
+  searchParams: Promise<{ decided?: string; released?: string; mailCode?: string; noticeError?: string; conflictBy?: string; conflictAs?: string; conflictDecision?: string; conflictComment?: string }>;
 }) {
   const { id } = await params;
-  const { decided, released, mailError, noticeError, conflictBy, conflictAs, conflictDecision, conflictComment } = await searchParams;
+  const { decided, released, mailCode, noticeError, conflictBy, conflictAs, conflictDecision, conflictComment } = await searchParams;
   // STF-B-12: stamped now, sent back unchanged by the decision form, so the
   // server action can tell whether someone else decided after this render.
   const loadedAtMs = nowMs();
@@ -314,6 +317,34 @@ export default async function CandidateReviewPage({
     .limit(1);
   const nextWaiting = ((waiting || [])[0] ?? null) as unknown as { id: string; candidate: { full_name: string } | null } | null;
 
+  // Batch 34 (U7): every attempt this person has at this test. Read on its
+  // own and tolerant of migration 0029 not being run yet (no attempt_no).
+  let attemptRows: (AttemptRow & { submitted_at?: string | null })[] = [];
+  {
+    const withNo = await supabase
+      .from("candidate_assessments")
+      .select("id, status, attempt_no, invited_at, submitted_at")
+      .eq("assessment_id", ca.assessment_id)
+      .eq("candidate_id", ca.candidate_id);
+    if (!withNo.error) attemptRows = (withNo.data || []) as typeof attemptRows;
+    else {
+      const plain = await supabase
+        .from("candidate_assessments")
+        .select("id, status, invited_at, submitted_at")
+        .eq("assessment_id", ca.assessment_id)
+        .eq("candidate_id", ca.candidate_id);
+      attemptRows = (plain.data || []) as typeof attemptRows;
+    }
+  }
+  attemptRows = sortAttempts(attemptRows);
+  const thisAttempt = attemptRows.find((a) => a.id === id);
+  const thisAttemptNo = attemptNumber(thisAttempt);
+  const otherAttempts = attemptRows.filter((a) => a.id !== id);
+  const openOther = otherAttempts.find((a) => isOpenStatus(a.status)) ?? null;
+  const isLatestAttempt = attemptRows.length === 0 || attemptRows[0].id === id;
+  const canStartNewAttempt = isFinishedStatus(ca.status) && !openOther && isLatestAttempt && !isOwnAssessment;
+  const newAttemptNo = nextAttemptNo(attemptRows.length ? attemptRows : [{ attempt_no: thisAttemptNo }]);
+
   return (
     <div className="px-6 lg:px-10 py-8 max-w-[1280px] mx-auto print-page">
       <ToastFromParams specs={TOAST_SPECS} />
@@ -336,8 +367,27 @@ export default async function CandidateReviewPage({
             <p className="text-sm text-muted">{candidate?.email}</p>
             <p className="text-xs text-muted mt-1.5 flex flex-wrap items-center gap-2">
               {assessment?.title}
+              {thisAttemptNo > 1 && <span className="font-semibold text-foreground">{fillText(t.attemptN, { n: thisAttemptNo })}</span>}
               <StatusBadge status={ca.status} labels={statusLabels} />
             </p>
+            {otherAttempts.length > 0 && (
+              <div className="text-xs text-muted mt-2 no-print">
+                <span className="font-semibold">{t.otherAttempts}:</span>{" "}
+                {otherAttempts.map((a, i) => (
+                  <span key={a.id}>
+                    {i > 0 && " · "}
+                    <Link href={`/staff/reports/candidates/${a.id}`} className="font-semibold text-accent-dark hover:underline">
+                      {fillText(t.attemptN, { n: attemptNumber(a) })}
+                    </Link>{" "}
+                    ({statusLabels[a.status as keyof typeof statusLabels] ?? a.status}
+                    {a.submitted_at ? `, ${new Date(a.submitted_at).toLocaleDateString(locale)}` : ""})
+                  </span>
+                ))}
+              </div>
+            )}
+            {openOther && isFinishedStatus(ca.status) && (
+              <p className="text-xs text-muted mt-1 no-print">{fillText(t.openAttemptExists, { n: attemptNumber(openOther) })}</p>
+            )}
           </div>
         </div>
         <div className="flex items-center gap-2 no-print">
@@ -351,6 +401,27 @@ export default async function CandidateReviewPage({
           <PrintButton label={t.print} />
         </div>
       </div>
+
+      {canStartNewAttempt && (
+        <details className="mb-6 no-print rounded-card border border-line bg-surface p-4 max-w-xl">
+          <summary className="cursor-pointer text-sm font-semibold text-accent-dark">{t.newAttempt}</summary>
+          <form action={startNewAttemptForm} className="mt-3 space-y-3">
+            <input type="hidden" name="attempt_id" value={id} />
+            <input type="hidden" name="return_to" value="report" />
+            <p className="text-sm text-foreground">{fillText(t.newAttemptBody, { name: candidate?.full_name ?? "", n: newAttemptNo })}</p>
+            <label className="block text-xs font-semibold text-muted max-w-xs">
+              {t.newAttemptDeadline}
+              <input
+                type="date"
+                name="due_date"
+                min={orgToday()}
+                className="block w-full mt-1 bg-surface border border-line-control rounded-md px-2.5 py-1.5 text-sm text-foreground"
+              />
+            </label>
+            <SubmitButton size="sm">{fillText(t.newAttemptConfirm, { n: newAttemptNo })}</SubmitButton>
+          </form>
+        </details>
+      )}
 
       {decided && decided in t.decidedWords ? (
         <Callout
@@ -379,7 +450,7 @@ export default async function CandidateReviewPage({
       ) : null}
       {isReleaseOutcome(released) ? (
         <Callout tone={released === "sent" && !noticeError ? "good" : "warning"} role="status" className="mb-6 no-print">
-          {releaseOutcomeMessage(released, t, mailError, noticeError)}
+          {releaseOutcomeMessage(released, t, isMailErrorCode(mailCode) ? t.mailReasons[mailCode] : null, noticeError)}
         </Callout>
       ) : null}
 
