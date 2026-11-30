@@ -10,6 +10,8 @@ import { regenerateQuestion, translateAssessmentText } from "@/lib/generation";
 
 const mocked = vi.mocked(callEngine);
 
+const CLAUDE = { key: "claude", provider: "anthropic" as const, model: "claude-sonnet-5", label: "Claude", extra: { thinking: "disabled" as const } };
+
 const competency = { code: "CUST", name: "Customer focus", category: "Core", description: null, indicators: [] };
 const options = {
   language: "az" as const,
@@ -34,7 +36,7 @@ describe("translateAssessmentText", () => {
       }),
       usage: {},
     } as never);
-    const out = await translateAssessmentText("claude", "key", "az", sections, items);
+    const out = await translateAssessmentText(CLAUDE, "key", "az", sections, items);
     expect(out.sections.s1).toBe("Müştəri yönümlülüyü");
     expect(out.questions.q1.options).toHaveLength(4);
   });
@@ -47,7 +49,7 @@ describe("translateAssessmentText", () => {
       }),
       usage: {},
     } as never);
-    await expect(translateAssessmentText("claude", "key", "az", sections, items)).rejects.toThrow(/changed the options/);
+    await expect(translateAssessmentText(CLAUDE, "key", "az", sections, items)).rejects.toThrow(/changed the options/);
   });
 
   it("rejects a translation that leaves out a section title", async () => {
@@ -55,7 +57,7 @@ describe("translateAssessmentText", () => {
       text: JSON.stringify({ sections: [], questions: [{ id: "q1", prompt: "Prompt text here", options: ["A", "B", "C", "D"] }] }),
       usage: {},
     } as never);
-    await expect(translateAssessmentText("claude", "key", "az", sections, items)).rejects.toThrow(/section title/);
+    await expect(translateAssessmentText(CLAUDE, "key", "az", sections, items)).rejects.toThrow(/section title/);
   });
 });
 
@@ -83,7 +85,7 @@ describe("regenerateQuestion", () => {
       }),
       usage: {},
     } as never);
-    const out = await regenerateQuestion("claude", "key", competency, options, {
+    const out = await regenerateQuestion(CLAUDE, "key", competency, options, {
       type: "mcq",
       previousPrompt: "Old premise",
       note: "make it harder",
@@ -98,7 +100,7 @@ describe("regenerateQuestion", () => {
       usage: {},
     } as never);
     await expect(
-      regenerateQuestion("claude", "key", competency, options, { type: "mcq", previousPrompt: "Old premise", note: "" })
+      regenerateQuestion(CLAUDE, "key", competency, options, { type: "mcq", previousPrompt: "Old premise", note: "" })
     ).rejects.toThrow(/right shape/);
   });
 });

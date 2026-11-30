@@ -24,7 +24,7 @@
 
 import ExcelJS from "exceljs";
 import { redactForAi, type RedactionReport } from "@/lib/ai-input";
-import type { EngineKey } from "@/lib/ai-engine";
+import type { EngineConfig } from "@/lib/ai-engine";
 
 export type MethodologyTag =
   | "Hogan-style derailment"
@@ -356,7 +356,7 @@ Return ONLY valid JSON, no markdown fences, no commentary:
 }
 
 export async function extractCasesWithAI(
-  engine: EngineKey,
+  engine: EngineConfig,
   apiKey: string,
   text: string,
   competencies: { code: string; name: string }[]

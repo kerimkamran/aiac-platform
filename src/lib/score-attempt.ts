@@ -3,6 +3,7 @@ import type { SupabaseClient } from "@supabase/supabase-js";
 import { scoreTextResponse, type CompetencyContext, type ScoreResult, type ScoringEngine } from "@/lib/scoring";
 import { isLevelKey } from "@/lib/levels";
 import { mcqRationale } from "@/lib/score-change";
+import { loadEngineConfig } from "@/lib/engine-config";
 
 /**
  * Scores one submitted attempt. It runs on the server with the service-role
@@ -65,14 +66,11 @@ export async function scoreAttempt(
 
   const meta = ca.assessments as unknown as { engine: string | null; target_level: string | null } | null;
   const targetLevel = isLevelKey(meta?.target_level) ? meta!.target_level : null;
-  const engine: ScoringEngine | null =
-    meta?.engine === "claude" || meta?.engine === "fugu" || meta?.engine === "kimi" ? meta.engine : null;
-
-  let apiKey: string | null = null;
-  if (engine) {
-    const { data } = await db.rpc("get_engine_api_key_for_scoring", { p_engine_key: engine });
-    apiKey = (data as string | null) || null;
-  }
+  // The engine the test was generated with, with its key. Null when it was
+  // removed, switched off or has no key: scoring then uses the fallback.
+  const loaded = meta?.engine ? await loadEngineConfig(db, meta.engine) : null;
+  const engine: ScoringEngine | null = loaded?.config ?? null;
+  const apiKey: string | null = loaded?.apiKey ?? null;
 
   const [{ data: sectionRows }, existing] = await Promise.all([
     db.from("assessment_sections").select("id, competency_id, sequence").eq("assessment_id", ca.assessment_id).order("sequence"),

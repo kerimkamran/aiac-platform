@@ -1,7 +1,7 @@
 import Link from "next/link";
 import { createClient } from "@/lib/supabase/server";
 import { PageHeader, Card, Icon } from "@/components/ui";
-import { updateEmailTemplate, uploadEmailImage, removeEmailImage, updateEngineSettings, clearEngineKey } from "./actions";
+import { updateEmailTemplate, uploadEmailImage, removeEmailImage } from "./actions";
 import { ToastFromParams, type ToastSpec } from "@/components/Toaster";
 import { buttonClass } from "@/components/ui/Button";
 
@@ -23,11 +23,6 @@ export default async function SettingsPage({
     .select("subject, body_html, image_url, updated_at")
     .eq("template_key", "candidate_invite")
     .maybeSingle();
-
-  const { data: engines } = await supabase
-    .from("generation_engines")
-    .select("key, display_name, api_key_secret_id, enabled, updated_at")
-    .order("key");
 
   const { data: auditRows } = await supabase
     .from("admin_audit_log")
@@ -144,51 +139,9 @@ export default async function SettingsPage({
       <Card className="p-6 mb-6">
         <p className="text-sm font-bold text-foreground mb-1 flex items-center gap-2">
           <Icon name="wand" className="w-4 h-4 text-accent-dark" />
-          AI generation engines
+          AI engines
         </p>
-        <p className="text-xs text-muted mb-5">
-          Connect Claude, Sakana Fugu, and/or Kimi to generate Korn Ferry / Mercer / WTW / Thomas-caliber situational
-          judgment cases and questions from the competency library. Admin-only — keys are never shown to other
-          staff or candidates.
-        </p>
-        <div className="space-y-5">
-          {(engines || []).map((e) => (
-            <div key={e.key} className="border border-line rounded-xl p-4">
-              <div className="flex items-center justify-between gap-3 mb-3">
-                <p className="text-sm font-bold text-foreground">{e.display_name}</p>
-                <span
-                  className={`text-xs font-semibold px-2 py-0.5 rounded-full ring-1 ring-inset ${
-                    e.enabled && e.api_key_secret_id
-                      ? "bg-good-soft text-good ring-good/30"
-                      : "bg-line-soft text-muted ring-line"
-                  }`}
-                >
-                  {e.enabled && e.api_key_secret_id ? "Active" : "Not configured"}
-                </span>
-              </div>
-              <form action={updateEngineSettings.bind(null, e.key as "claude" | "fugu" | "kimi")} className="flex flex-wrap items-center gap-3">
-                <label className="inline-flex items-center gap-2 text-xs font-medium cursor-pointer">
-                  <input type="checkbox" name="enabled" defaultChecked={e.enabled} className="w-4 h-4 accent-[color:var(--brand)]" />
-                  Enabled
-                </label>
-                <input
-                  name="api_key"
-                  type="password"
-                  placeholder={e.api_key_secret_id ? "•••••••••••• (set — leave blank to keep)" : "Paste API key"}
-                  className="flex-1 min-w-48 bg-surface border border-line-control rounded-xl px-3.5 py-2 text-sm placeholder:text-muted focus:outline-none focus:ring-2 focus:ring-accent"
-                />
-                <button className={buttonClass({ size: "sm" })}>
-                  Save
-                </button>
-              </form>
-              {e.api_key_secret_id && (
-                <form action={clearEngineKey.bind(null, e.key as "claude" | "fugu" | "kimi")} className="mt-2">
-                  <button className="text-xs text-critical hover:underline">Remove key & disable</button>
-                </form>
-              )}
-            </div>
-          ))}
-        </div>
+        <p className="text-sm text-muted">AI engines are managed by the Super Admin.</p>
       </Card>
 
       <Card className="p-6 bg-surface/60 border-dashed mb-6">

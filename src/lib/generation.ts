@@ -1,4 +1,4 @@
-import { callEngine, extractJson, type EngineKey, type EngineUsage } from "@/lib/ai-engine";
+import { callEngine, extractJson, type EngineConfig, type EngineUsage } from "@/lib/ai-engine";
 import { CASE_DESIGN_PLAYBOOK } from "@/lib/case-playbook";
 import type { ContextItem } from "@/lib/ai-context";
 import { LEVELS, type LevelKey } from "@/lib/levels";
@@ -478,7 +478,7 @@ export async function generateChunk(
 }
 
 export async function generateAssessmentContent(
-  engine: EngineKey,
+  engine: EngineConfig,
   apiKey: string,
   competencies: CompetencyForPrompt[],
   options: GenerationOptions
@@ -558,7 +558,7 @@ export type RegenerateRequest = {
 };
 
 export async function regenerateQuestion(
-  engine: EngineKey,
+  engine: EngineConfig,
   apiKey: string,
   competency: CompetencyForPrompt,
   options: GenerationOptions,
@@ -615,7 +615,7 @@ export type TranslationResult = {
 // and the number of options are fixed by the caller and checked here, so the
 // correct answer stays on the same option.
 export async function translateAssessmentText(
-  engine: EngineKey,
+  engine: EngineConfig,
   apiKey: string,
   language: "az" | "ru",
   sections: TranslationSection[],

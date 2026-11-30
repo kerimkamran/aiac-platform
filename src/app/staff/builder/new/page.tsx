@@ -69,7 +69,7 @@ export default async function NewAssessmentPage() {
               : usedCount >= policy.monthlyQuota
                 ? "The monthly AI quota is used up. You can still create empty drafts."
                 : !catalogEngines.some((e) => e.enabled && e.configured)
-                  ? "No AI engine is set up yet. Ask an admin to add an API key in AI & data. You can still create empty drafts."
+                  ? "No AI engine is set up yet. Ask the Super Admin to add one in AI engines. You can still create empty drafts."
                   : null
         }
         quota={{ used: usedCount, total: policy.monthlyQuota }}

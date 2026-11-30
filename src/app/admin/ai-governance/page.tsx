@@ -1,7 +1,8 @@
 import { createClient } from "@/lib/supabase/server";
 import { getSettings } from "@/lib/authz";
 import { Avatar, Card, Icon, PageHeader } from "@/components/ui";
-import { saveSettings, setEngineContextConsent } from "../actions";
+import Link from "next/link";
+import { saveSettings } from "../actions";
 import { buttonClass } from "@/components/ui/Button";
 
 type AiSettings = { scoring_enabled: boolean; allowed_roles: string[]; monthly_quota: number; model: string };
@@ -20,7 +21,7 @@ export default async function AdminAiGovernancePage() {
   monthStart.setHours(0, 0, 0, 0);
 
   const [{ data: engines }, { data: monthUsage }, { data: aiAudit }] = await Promise.all([
-    supabase.from("generation_engines").select("key, display_name, enabled, api_key_secret_id, allow_context").order("key"),
+    supabase.from("generation_engines").select("key, display_name, enabled, api_key_secret_id, allow_context").is("removed_at", null).order("display_name"),
     supabase.rpc("ai_runs_this_month"),
     supabase
       .from("admin_audit_log")
@@ -64,13 +65,13 @@ export default async function AdminAiGovernancePage() {
             </div>
             <div className="grid grid-cols-2 gap-4">
               <div>
-                <label className="block text-xs font-semibold text-muted mb-1.5" htmlFor="model">Default model</label>
-                <select id="model" name="model" defaultValue={settings.model} className={input}>
-                  {(engines || []).map((e) => (
-                    <option key={e.key} value={e.key}>{e.display_name}{e.enabled ? "" : " (disabled)"}</option>
-                  ))}
-                  {(!engines || engines.length === 0) && <option value="claude">Claude</option>}
-                </select>
+                <p className="block text-xs font-semibold text-muted mb-1.5">Default engine</p>
+                <p className="text-sm font-semibold text-foreground">
+                  {(engines || []).find((e) => e.key === settings.model)?.display_name || settings.model}
+                </p>
+                <Link href="/admin/ai-engines" className="text-xs font-semibold text-accent-dark hover:underline">
+                  Change on AI engines
+                </Link>
               </div>
               <div>
                 <label className="block text-xs font-semibold text-muted mb-1.5" htmlFor="monthly_quota">Monthly AI action quota</label>
@@ -86,36 +87,27 @@ export default async function AdminAiGovernancePage() {
             <div>
               <p className="text-sm font-bold text-foreground flex items-center gap-2">
                 <Icon name="shield" className="w-4 h-4 text-accent-dark" />
-                Context an engine may receive
+                Engines
               </p>
               <p className="text-xs text-muted mt-1">
-                Job descriptions, notes and reference files are sent only to engines switched on here. Emails and phone numbers are removed first. Everything else still goes to every engine.
+                Engines, their keys and whether they may receive job descriptions and files are managed on AI engines. Emails and phone numbers are always removed first.
               </p>
             </div>
             <ul className="divide-y divide-line">
-              {(engines || []).map((e) => {
-                const save = setEngineContextConsent.bind(null, e.key);
-                return (
-                  <li key={e.key} className="py-3">
-                    <form action={save} className="flex flex-wrap items-center justify-between gap-3">
-                      <div className="text-sm">
-                        <p className="font-semibold text-foreground">{e.display_name}</p>
-                        <p className="text-xs text-muted">
-                          {!e.api_key_secret_id ? "No API key" : e.enabled ? "On" : "Switched off"}
-                        </p>
-                      </div>
-                      <div className="flex items-center gap-3">
-                        <label className="inline-flex items-center gap-2 text-xs font-medium cursor-pointer">
-                          <input type="checkbox" name="allow_context" defaultChecked={!!e.allow_context} className="w-4 h-4 accent-[color:var(--brand)]" />
-                          Allow job descriptions and files
-                        </label>
-                        <button className="text-xs font-semibold border border-line rounded-lg px-3 py-1.5 hover:border-accent">Save</button>
-                      </div>
-                    </form>
-                  </li>
-                );
-              })}
+              {(engines || []).map((e) => (
+                <li key={e.key} className="py-2.5 flex flex-wrap items-center justify-between gap-3 text-sm">
+                  <span className="font-semibold text-foreground">{e.display_name}</span>
+                  <span className="text-xs text-muted">
+                    {!e.api_key_secret_id ? "No API key" : e.enabled ? "On" : "Switched off"}
+                    {" · "}
+                    {e.allow_context ? "May receive job descriptions" : "Competencies and level only"}
+                  </span>
+                </li>
+              ))}
             </ul>
+            <Link href="/admin/ai-engines" className={buttonClass({ variant: "secondary", size: "sm" })}>
+              Manage AI engines
+            </Link>
           </Card>
 
           <Card className="p-6">

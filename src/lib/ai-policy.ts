@@ -1,4 +1,5 @@
 import type { EngineKey } from "@/lib/ai-engine";
+import { isEngineKey } from "@/lib/engine-rules";
 
 // One place that decides whether an AI generation may run, based on the AI
 // Governance settings (app_settings key 'ai') that admins edit at /admin/ai-governance.
@@ -13,8 +14,6 @@ export type AiPolicy = {
 };
 
 type SupabaseLike = Awaited<ReturnType<typeof import("@/lib/supabase/server").createClient>>;
-
-const ENGINES: EngineKey[] = ["claude", "fugu", "kimi"];
 
 export const DEFAULT_AI_POLICY: AiPolicy = {
   enabled: true,
@@ -38,7 +37,9 @@ export async function loadAiPolicy(supabase: SupabaseLike): Promise<AiPolicy> {
       : DEFAULT_AI_POLICY.allowedRoles,
     monthlyQuota:
       typeof raw.monthly_quota === "number" && Number.isFinite(raw.monthly_quota) ? Math.max(0, raw.monthly_quota) : DEFAULT_AI_POLICY.monthlyQuota,
-    defaultEngine: ENGINES.includes(raw.model as EngineKey) ? (raw.model as EngineKey) : DEFAULT_AI_POLICY.defaultEngine,
+    // Any engine the Super Admin added. Whether it is on and has a key is
+    // checked when the engine is loaded.
+    defaultEngine: isEngineKey(raw.model) ? raw.model : DEFAULT_AI_POLICY.defaultEngine,
   };
 }
 

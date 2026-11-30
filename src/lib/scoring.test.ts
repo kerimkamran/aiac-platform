@@ -46,3 +46,57 @@ describe("fallback scorer and nonsense answers", () => {
     expect(r.score).toBeGreaterThan(30);
   });
 });
+
+describe("AI scoring through callEngine", () => {
+  const answer = "I call the client first. Then I agree a fix with the network team. I promise a follow-up within the hour.";
+  const competency = { name: "Customer focus", description: null, indicators: [] };
+  const kimi = {
+    key: "kimi",
+    provider: "openai_compatible" as const,
+    model: "moonshot-v1-32k",
+    baseUrl: "https://api.moonshot.ai/v1",
+    label: "Kimi",
+    extra: { temperature: 0.4, scoring_temperature: 0.2 },
+  };
+
+  it("sends the scoring settings and a small budget, and reads the score", async () => {
+    const { vi } = await import("vitest");
+    const fetchMock = vi.fn(async () =>
+      new Response(JSON.stringify({ choices: [{ finish_reason: "stop", message: { content: '{"score": 80, "rationale": "Specific.", "needsReview": false}' } }] }), { status: 200 })
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    try {
+      const { scoreTextResponse } = await import("./scoring");
+      const r = await scoreTextResponse({ questionPrompt: "Q", responseText: answer, competency, engine: kimi, apiKey: "k" });
+      expect(r).toEqual({ score: 80, rationale: "Specific.", needsReview: false });
+      const body = JSON.parse(String((fetchMock.mock.calls[0] as unknown as [string, RequestInit])[1].body));
+      expect(body.temperature).toBe(0.2);
+      expect(body.max_tokens).toBe(1024);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("falls back to the heuristic when the engine fails", async () => {
+    const { vi } = await import("vitest");
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    vi.stubGlobal("fetch", vi.fn(async () => new Response("{}", { status: 500 })));
+    try {
+      const { scoreTextResponse, isUnreadByAi } = await import("./scoring");
+      const r = await scoreTextResponse({ questionPrompt: "Q", responseText: answer, competency, engine: kimi, apiKey: "k" });
+      expect(isUnreadByAi(r.rationale)).toBe(true);
+      expect(r.needsReview).toBe(true);
+    } finally {
+      vi.unstubAllGlobals();
+      vi.restoreAllMocks();
+    }
+  });
+
+  it("gives reasoning engines more room", async () => {
+    const { scoringMaxTokens } = await import("./scoring");
+    expect(scoringMaxTokens(kimi)).toBe(1024);
+    expect(scoringMaxTokens({ key: "c", provider: "anthropic", model: "claude-sonnet-5", label: "C", extra: { thinking: "disabled" } })).toBe(1024);
+    expect(scoringMaxTokens({ key: "f", provider: "openai_compatible", model: "fugu", baseUrl: "https://a.b/v1", label: "F", extra: { scoring_reasoning_effort: "medium" } })).toBe(4096);
+    expect(scoringMaxTokens({ key: "g", provider: "google", model: "gemini-x", label: "G" })).toBe(4096);
+  });
+});

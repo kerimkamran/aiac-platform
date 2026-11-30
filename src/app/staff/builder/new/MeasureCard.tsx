@@ -284,7 +284,7 @@ export function MeasureCard({
             ))}
           </select>
           <p className="text-xs text-muted">
-            Only engines approved in AI Governance receive job descriptions and reference files. Others get the competencies and level only.
+            Only engines the Super Admin approved receive job descriptions and reference files. Others get the competencies and level only.
           </p>
           </div>
         </div>

@@ -7,6 +7,8 @@ import { redirect } from "next/navigation";
 import { revalidatePath } from "next/cache";
 import { assertCanGenerate, AiPolicyError, loadAiPolicy, type AiPolicy } from "@/lib/ai-policy";
 import type { EngineKey } from "@/lib/ai-engine";
+import { isEngineKey } from "@/lib/engine-rules";
+import { loadEngineConfig, type LoadedEngine } from "@/lib/engine-config";
 import {
   generateAssessmentContent,
   regenerateQuestion,
@@ -248,7 +250,7 @@ type EnginePolicy = { key: string; display_name: string; enabled: boolean; confi
 // Uses the engine the admin picked if it is valid, else the default model from
 // AI Governance.
 function chooseEngine(raw: string | null | undefined, fallback: EngineKey): EngineKey {
-  return raw === "claude" || raw === "fugu" || raw === "kimi" ? raw : fallback;
+  return isEngineKey(raw) ? raw : fallback;
 }
 
 // Records one AI generation attempt with its metadata (level, batch,
@@ -298,41 +300,31 @@ async function finishGenerationRun(
   });
 }
 
-function engineDisplayName(engine: "claude" | "fugu" | "kimi"): string {
-  if (engine === "claude") return "Claude";
-  if (engine === "kimi") return "Kimi";
-  return "Sakana Fugu";
+// The name staff see for an engine, from the staff-safe engine list.
+async function engineDisplayName(supabase: Awaited<ReturnType<typeof createClient>>, engineKey: EngineKey): Promise<string> {
+  const { data: rows } = await supabase.rpc("engine_policy_for_staff");
+  return ((rows || []) as EnginePolicy[]).find((e) => e.key === engineKey)?.display_name || "The AI engine";
 }
 
+// Loads the engine's settings and key together (src/lib/engine-config.ts).
 async function loadEngine(
   supabase: Awaited<ReturnType<typeof createClient>>,
-  engineKey: "claude" | "fugu" | "kimi"
-) {
-  // Read through the staff-safe function: generation_engines itself is
-  // admin-only, so a recruiter's direct read would come back empty.
-  const { data: rows } = await supabase.rpc("engine_policy_for_staff");
-  const engine = ((rows || []) as EnginePolicy[]).find((e) => e.key === engineKey) ?? null;
-
-  // The key itself lives in Supabase Vault (encrypted at rest), not on this
-  // row -- get_engine_api_key() is a SECURITY DEFINER RPC that decrypts it
-  // server-side only, re-checking is_staff() independently of this call site.
-  // The browser-callable key function is closed (migration 0022): the check that
-  // this person may use AI runs as them, and the key is read with the server's
-  // own key, so a signed-in user can never fetch it from the browser (BLD-B-25).
+  engineKey: EngineKey
+): Promise<LoadedEngine> {
+  // The key lives in Supabase Vault (encrypted at rest). The browser-callable
+  // key function is closed (migration 0022): the check that this person may
+  // use AI runs as them, and the key is read with the server's own key, so a
+  // signed-in user can never fetch it from the browser (BLD-B-25).
   const { data: allowed } = await supabase.rpc("can_use_ai");
   const admin = createAdminClient();
-  let apiKey: string | null = null;
-  if (allowed && admin) {
-    const { data } = await admin.rpc("get_engine_api_key_for_scoring", { p_engine_key: engineKey });
-    apiKey = (data as string | null) ?? null;
-  }
-
-  if (!engine || !engine.enabled || !engine.configured || !apiKey) {
+  const loaded = allowed && admin ? await loadEngineConfig(admin, engineKey) : null;
+  if (!loaded) {
+    const name = await engineDisplayName(supabase, engineKey);
     throw new Error(
-      `The ${engineDisplayName(engineKey)} engine isn't configured. Add an API key and enable it in Settings first.`
+      `${name === "The AI engine" ? name : `The ${name} engine`} isn't available: it has no API key or is switched off. Ask the Super Admin to check it in AI engines.`
     );
   }
-  return apiKey as string;
+  return loaded;
 }
 
 // Takes competency rows the caller already fetched (avoids a second round trip
@@ -601,7 +593,7 @@ export async function generateDraft(input: DraftInput): Promise<DraftResult> {
     return { ok: false, error: e instanceof Error ? e.message : "The context couldn't be prepared.", emptyDraftAllowed: false };
   }
   if (!contextAllowed && hadContext) {
-    warnings.push(`${engineDisplayName(engineKey)} isn't approved for job descriptions or files, so this draft was generated from the competencies and level only.`);
+    warnings.push(`${await engineDisplayName(supabase, engineKey)} isn't approved for job descriptions or files, so this draft was generated from the competencies and level only.`);
   }
   if (prepared.trimmed.length > 0) warnings.push(`Trimmed to fit the context limit: ${prepared.trimmed.join(", ")}.`);
   if (prepared.redaction.emails + prepared.redaction.phones > 0) {
@@ -618,7 +610,7 @@ export async function generateDraft(input: DraftInput): Promise<DraftResult> {
 
   let runId: string | null = null;
   try {
-    const [apiKey, { data: comps }] = await Promise.all([
+    const [engine, { data: comps }] = await Promise.all([
       loadEngine(supabase, engineKey),
       supabase.from("competencies").select("id, code, name, category, description").in("id", input.competencyIds),
     ]);
@@ -637,7 +629,7 @@ export async function generateDraft(input: DraftInput): Promise<DraftResult> {
     });
 
     const competencies = await loadCompetenciesForPrompt(supabase, levelComps);
-    const result = await generateAssessmentContent(engineKey, apiKey, competencies, {
+    const result = await generateAssessmentContent(engine.config, engine.apiKey, competencies, {
       language: input.language,
       level: input.level,
       purpose: input.purpose,
@@ -1074,7 +1066,7 @@ export async function regenerateOneQuestion(questionId: string, assessmentId: st
   const positionTitle = assessment.vacancy_title || assessment.title;
   const context: ContextItem[] = [];
 
-  const [apiKey, { data: compRows }] = await Promise.all([
+  const [engine, { data: compRows }] = await Promise.all([
     loadEngine(supabase, engineKey).catch((e: Error) => fail(e.message)),
     supabase.from("competencies").select("id, code, name, category, description").eq("id", question.competency_id!),
   ]);
@@ -1092,7 +1084,8 @@ export async function regenerateOneQuestion(questionId: string, assessmentId: st
   });
 
   try {
-    const result = await regenerateQuestion(engineKey, apiKey as string, competency, {
+    const loadedEngine = engine as LoadedEngine;
+    const result = await regenerateQuestion(loadedEngine.config, loadedEngine.apiKey, competency, {
       language,
       level,
       purpose: normalizePurposeKey(assessment.purpose),
@@ -1176,9 +1169,9 @@ export async function createTranslatedVersion(assessmentId: string, formData: Fo
   if (items.length === 0) fail("There are no questions to translate yet.");
 
   const engineKey = chooseEngine(src!.engine, policy.defaultEngine);
-  let apiKey: string;
+  let engine: LoadedEngine;
   try {
-    apiKey = await loadEngine(supabase, engineKey);
+    engine = await loadEngine(supabase, engineKey);
   } catch (e) {
     fail(e instanceof Error ? e.message : "The AI engine isn't available.");
     return;
@@ -1197,8 +1190,8 @@ export async function createTranslatedVersion(assessmentId: string, formData: Fo
   let translated: Awaited<ReturnType<typeof translateAssessmentText>>;
   try {
     translated = await translateAssessmentText(
-      engineKey,
-      apiKey,
+      engine.config,
+      engine.apiKey,
       language,
       sectionList.map((s) => ({ id: s.id, title: s.title })),
       items
