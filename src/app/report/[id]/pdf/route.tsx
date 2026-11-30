@@ -49,6 +49,17 @@ export async function GET(_req: Request, { params }: { params: Promise<{ id: str
   const assessment = ca.assessments as unknown as { title: string; vacancy_title: string | null; purpose: string | null } | null;
   const purpose = normalizePurpose(assessment?.purpose);
 
+  // Camera turned off or covered (live integrity events, 0027). Staff only:
+  // RLS returns nothing to a candidate, and the copy is reviewer-only anyway.
+  const { data: cameraRows } = isCandidate
+    ? { data: [] }
+    : await supabase
+        .from("integrity_event_counts")
+        .select("kind, n")
+        .eq("candidate_assessment_id", ca.id)
+        .in("kind", ["camera_lost", "camera_covered"]);
+  const cameraLostCount = ((cameraRows || []) as { n: number }[]).reduce((s, r) => s + (Number(r.n) || 0), 0);
+
   const { data: peerScoresRaw } = await supabase
     .from("candidate_assessments")
     .select("overall_score")
@@ -119,6 +130,7 @@ export async function GET(_req: Request, { params }: { params: Promise<{ id: str
     executiveSummary: reviewerView ? executiveSummary : null,
     submittedAt: ca.submitted_at,
     tabSwitchCount: reviewerView ? ca.tab_switch_count || 0 : 0,
+    cameraLostCount: reviewerView ? cameraLostCount : 0,
     competencies: competencyLines,
     responses: ((responses || []) as unknown as {
       response_text: string | null;

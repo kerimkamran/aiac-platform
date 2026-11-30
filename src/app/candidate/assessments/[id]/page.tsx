@@ -1,7 +1,7 @@
 import { createClient } from "@/lib/supabase/server";
 import Link from "next/link";
 import { redirect } from "next/navigation";
-import { saveDraft, startAssessment, submitAssessment } from "./actions";
+import { logIntegrityEvent, saveDraft, startAssessment, submitAssessment } from "./actions";
 import { AssessmentRunner, type RunnerSection } from "./runner";
 import { ProctoredAssessmentRunner } from "./proctoring-gate";
 import { Icon } from "@/components/ui/Icon";
@@ -179,6 +179,7 @@ export default async function TakeAssessmentPage({ params }: { params: Promise<{
   };
   const submitWithId = submitAssessment.bind(null, id);
   const saveDraftWithId = saveDraft.bind(null, id);
+  const logIntegrityWithId = logIntegrityEvent.bind(null, id);
 
   // Answers saved on the server (migration 0021). Read on its own and tolerant
   // of the column not existing yet: a failed read means no saved answers.
@@ -201,6 +202,7 @@ export default async function TakeAssessmentPage({ params }: { params: Promise<{
         sections={runnerSections}
         submitAction={submitWithId}
         saveDraftAction={saveDraftWithId}
+        logIntegrityAction={logIntegrityWithId}
         serverNowMs={serverNow}
         serverDraft={serverDraft}
         watermarkLabel={user.email || "confidential"}
@@ -222,6 +224,7 @@ export default async function TakeAssessmentPage({ params }: { params: Promise<{
       sections={runnerSections}
       submitAction={submitWithId}
       saveDraftAction={saveDraftWithId}
+        logIntegrityAction={logIntegrityWithId}
       serverNowMs={serverNow}
       serverDraft={serverDraft}
       watermarkLabel={user.email || "confidential"}

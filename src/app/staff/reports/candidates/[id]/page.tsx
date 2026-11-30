@@ -1,7 +1,8 @@
 import { createClient } from "@/lib/supabase/server";
 import Link from "next/link";
 import { notFound } from "next/navigation";
-import { submitReview, deleteProctoringRecording, requestManagerSignoff, releaseFeedback, setExtraTime, setDeadline, reviewAnswer, tellCandidateReviewed } from "./actions";
+import { submitReview, deleteProctoringRecording, requestManagerSignoff, releaseFeedback, setExtraTime, setDeadline, reviewAnswer, tellCandidateReviewed, getIntegrityEvents } from "./actions";
+import { IntegrityPanel } from "@/components/IntegrityPanel";
 import { ExtraTimeCard } from "@/components/ExtraTimeCard";
 import { Avatar, BenchmarkCard, Card, ExecutiveSummaryCard, Icon, ProgressBar, ScoreRing, ScoringDisclosure, StatusBadge, bandFor, categoryStyle } from "@/components/ui";
 import { checkNonsense } from "@/lib/nonsense";
@@ -127,6 +128,15 @@ export default async function CandidateReviewPage({
     .is("deleted_at", null)
     // Oldest first: an exam is recorded in consecutive parts (Part 1, 2, ...).
     .order("created_at", { ascending: true });
+
+  // Live integrity flags (Batch 31). Read on its own and tolerant of the
+  // table not existing yet (migration 0027): a failed read shows no events.
+  const { data: integrityRows } = await supabase
+    .from("integrity_events")
+    .select("id, kind, occurred_at, duration_ms, question_index")
+    .eq("candidate_assessment_id", id)
+    .order("occurred_at", { ascending: true })
+    .limit(300);
 
   const recordingsWithUrls = await Promise.all(
     (recordings || []).map(async (r) => {
@@ -520,6 +530,30 @@ export default async function CandidateReviewPage({
             })}
           </div>
         </Card>
+      )}
+
+      {/* Integrity flags: next to the recordings, live while the test runs. */}
+      {(ca.started_at || (integrityRows?.length ?? 0) > 0) && (
+        <IntegrityPanel
+          initialRows={integrityRows ?? []}
+          initialStatus={ca.status}
+          load={getIntegrityEvents.bind(null, id)}
+          locale={locale}
+          text={{
+            integrityTitle: t.integrityTitle,
+            integrityNote: t.integrityNote,
+            integrityNone: t.integrityNone,
+            integrityLive: t.integrityLive,
+            integrityKinds: t.integrityKinds,
+            integrityColTime: t.integrityColTime,
+            integrityColEvent: t.integrityColEvent,
+            integrityColDuration: t.integrityColDuration,
+            integrityColQuestion: t.integrityColQuestion,
+            integrityQuestion: t.integrityQuestion,
+            integrityMinSec: t.integrityMinSec,
+            integritySec: t.integritySec,
+          }}
+        />
       )}
 
       {/* Proctoring recordings */}

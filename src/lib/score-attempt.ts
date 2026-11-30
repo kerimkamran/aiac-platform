@@ -50,7 +50,7 @@ async function mapLimit<T, R>(items: T[], limit: number, fn: (item: T) => Promis
 
 export async function scoreAttempt(
   db: SupabaseClient,
-  input: { candidateAssessmentId: string; answers: Record<string, string>; tabSwitchCount?: number }
+  input: { candidateAssessmentId: string; answers: Record<string, string> }
 ): Promise<ScoreAttemptResult> {
   const caId = input.candidateAssessmentId;
 
@@ -201,7 +201,8 @@ export async function scoreAttempt(
 
   const overallScore = overallWeight > 0 ? Math.round((overallWeighted / overallWeight) * 10) / 10 : 0;
   const update: Record<string, unknown> = { status: "scored", overall_score: overallScore };
-  if (typeof input.tabSwitchCount === "number") update.tab_switch_count = input.tabSwitchCount;
+  // tab_switch_count is not written here: the database keeps it from live
+  // integrity events (log_integrity_event, 0027), on every path.
   const { error: finishError } = await db
     .from("candidate_assessments")
     .update(update)

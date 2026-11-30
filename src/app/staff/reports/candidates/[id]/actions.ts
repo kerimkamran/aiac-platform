@@ -347,3 +347,24 @@ export async function tellCandidateReviewed(candidateAssessmentId: string) {
   await logAudit({ module: "reports", action: "candidate_told_reviewed", targetId: candidateAssessmentId, targetUserId: ca!.candidate_id, details: {} });
   redirect(`${back}?told=1`);
 }
+
+// Live integrity flags (Batch 31): the events of one attempt and its status,
+// for the Integrity panel's 15-second refresh while the test is running.
+// Read with the staff member's own session, so RLS (is_staff) applies.
+export async function getIntegrityEvents(candidateAssessmentId: string): Promise<{
+  status: string | null;
+  rows: { id: string; kind: string; occurred_at: string; duration_ms: number | null; question_index: number | null }[];
+}> {
+  await requireRole(...STAFF_ROLES);
+  const supabase = await createClient();
+  const [{ data: ca }, { data: rows }] = await Promise.all([
+    supabase.from("candidate_assessments").select("status").eq("id", candidateAssessmentId).maybeSingle(),
+    supabase
+      .from("integrity_events")
+      .select("id, kind, occurred_at, duration_ms, question_index")
+      .eq("candidate_assessment_id", candidateAssessmentId)
+      .order("occurred_at", { ascending: true })
+      .limit(300),
+  ]);
+  return { status: (ca?.status as string | undefined) ?? null, rows: rows ?? [] };
+}

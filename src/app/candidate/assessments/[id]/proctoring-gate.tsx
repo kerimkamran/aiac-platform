@@ -7,6 +7,13 @@ import { buttonClass } from "@/components/ui/Button";
 import { AssessmentRunner, type RunnerSection } from "./runner";
 import type { Dict } from "@/i18n/en";
 import type { Lang } from "@/i18n";
+import { CoverDetector, FRAME_SAMPLE_MS, isFrameBlank } from "@/lib/integrity";
+import { useIntegrityLog, type LogIntegrityAction } from "./use-integrity-log";
+
+// Size of the frame sampled for the covered-camera check: small on purpose,
+// only the overall brightness and spread matter.
+const SAMPLE_W = 32;
+const SAMPLE_H = 24;
 
 // Set when the candidate allows the camera on the "ready to begin" page, so
 // the camera starts by itself when the timed part opens. The browser keeps the
@@ -54,7 +61,9 @@ export function ProctoredAssessmentRunner({
   contentLanguage,
   lang,
   text,
+  logIntegrityAction,
 }: {
+  logIntegrityAction?: LogIntegrityAction;
   saveDraftAction?: (answers: Record<string, string>) => Promise<boolean>;
   serverNowMs?: number;
   serverDraft?: Record<string, string> | null;
@@ -83,6 +92,66 @@ export function ProctoredAssessmentRunner({
   const pendingRef = useRef<Set<Promise<void>>>(new Set());
   const savedPartsRef = useRef(0);
   const stoppedRef = useRef(false);
+
+  // Live integrity flags (Batch 31, UAT U2). Once the exam is showing, the
+  // camera is watched: the track ending or going mute, the device being
+  // unplugged, and a covered lens (sampled frames that are black or flat).
+  // The candidate sees a warning at once and can turn the camera back on;
+  // the test keeps running and the reviewer gets the events.
+  const logIntegrity = useIntegrityLog(logIntegrityAction);
+  const questionIdxRef = useRef(0);
+  const onQuestionIndexChange = useCallback((i: number) => {
+    questionIdxRef.current = i;
+  }, []);
+  const [camera, setCamera] = useState<"ok" | "lost" | "covered">("ok");
+  const cameraRef = useRef<"ok" | "lost" | "covered">("ok");
+  const [restoring, setRestoring] = useState(false);
+  const [restoreFailed, setRestoreFailed] = useState(false);
+  const [streamVersion, setStreamVersion] = useState(0);
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const detachTrackRef = useRef<(() => void) | null>(null);
+  const coverRef = useRef(new CoverDetector());
+
+  const setCameraState = useCallback(
+    (next: "ok" | "lost" | "covered", reason: string) => {
+      const prev = cameraRef.current;
+      if (prev === next) return;
+      cameraRef.current = next;
+      setCamera(next);
+      const questionIndex = questionIdxRef.current;
+      if (next === "lost") logIntegrity({ kind: "camera_lost", questionIndex, details: { reason } });
+      else if (next === "covered") logIntegrity({ kind: "camera_covered", questionIndex, details: { reason } });
+      else logIntegrity({ kind: "camera_restored", questionIndex, details: { reason } });
+    },
+    [logIntegrity]
+  );
+
+  // Listens to the camera track. A replaced stream detaches the old listeners.
+  const watchTrack = useCallback(
+    (stream: MediaStream) => {
+      detachTrackRef.current?.();
+      const track = stream.getVideoTracks()[0];
+      if (!track) return;
+      const onEnded = () => {
+        if (!stoppedRef.current) setCameraState("lost", "ended");
+      };
+      const onMute = () => {
+        if (!stoppedRef.current) setCameraState("lost", "muted");
+      };
+      const onUnmute = () => {
+        if (!stoppedRef.current && cameraRef.current === "lost") setCameraState("ok", "unmuted");
+      };
+      track.addEventListener("ended", onEnded);
+      track.addEventListener("mute", onMute);
+      track.addEventListener("unmute", onUnmute);
+      detachTrackRef.current = () => {
+        track.removeEventListener("ended", onEnded);
+        track.removeEventListener("mute", onMute);
+        track.removeEventListener("unmute", onUnmute);
+      };
+    },
+    [setCameraState]
+  );
 
   // Uploads one finished part and records it, so the reviewer sees every part
   // that made it to the server even if a later one is lost.
@@ -117,15 +186,30 @@ export function ProctoredAssessmentRunner({
     const stream = mediaRef.current;
     const format = formatRef.current;
     if (!stream || !format || stoppedRef.current) return;
-    const recorder = new MediaRecorder(stream, { mimeType: format.mime });
+    // A camera that has gone (unplugged, permission revoked) cannot be
+    // recorded: wait for "Turn camera back on" instead of throwing every
+    // minute. The camera-lost flag is raised by the track listeners.
+    if (!stream.getVideoTracks().some((t) => t.readyState === "live")) return;
+    let recorder: MediaRecorder;
+    try {
+      recorder = new MediaRecorder(stream, { mimeType: format.mime });
+    } catch {
+      return;
+    }
     const chunks: Blob[] = [];
-    const part = (partRef.current += 1);
     const partStartedAt = Date.now();
+    let part = 0;
     recorder.ondataavailable = (e) => {
       if (e.data.size > 0) chunks.push(e.data);
     };
     recorder.onstop = () => uploadPart(new Blob(chunks, { type: format.mime.split(";")[0] }), part, partStartedAt);
-    recorder.start(1000);
+    recorder.onerror = () => {};
+    try {
+      recorder.start(1000);
+    } catch {
+      return;
+    }
+    part = partRef.current += 1;
     recorderRef.current = recorder;
   }, [uploadPart]);
 
@@ -142,6 +226,7 @@ export function ProctoredAssessmentRunner({
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
       mediaRef.current = stream;
+      watchTrack(stream);
       startedAtRef.current = Date.now();
       stoppedRef.current = false;
 
@@ -165,7 +250,101 @@ export function ProctoredAssessmentRunner({
       setErrorMsg(text.gate.blocked);
       setStage("error");
     }
-  }, [storageBackend, startPart, stopPart, text.gate.blocked]);
+  }, [storageBackend, startPart, stopPart, text.gate.blocked, watchTrack]);
+
+  // "Turn camera back on": asks for the camera again, swaps the stream in and
+  // starts a new recording part. Logged as camera_restored.
+  const restoreCamera = useCallback(async () => {
+    setRestoring(true);
+    setRestoreFailed(false);
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+      if (stoppedRef.current) {
+        stream.getTracks().forEach((t) => t.stop());
+        return;
+      }
+      detachTrackRef.current?.();
+      stopPart();
+      mediaRef.current?.getTracks().forEach((t) => t.stop());
+      mediaRef.current = stream;
+      watchTrack(stream);
+      coverRef.current.reset();
+      setStreamVersion((v) => v + 1);
+      if (storageBackend === "supabase" && formatRef.current) {
+        startPart();
+        if (!rotateTimerRef.current) {
+          rotateTimerRef.current = setInterval(() => {
+            stopPart();
+            startPart();
+          }, SEGMENT_MS);
+        }
+      }
+      if (cameraRef.current === "ok") {
+        logIntegrity({ kind: "camera_restored", questionIndex: questionIdxRef.current, details: { reason: "restarted" } });
+      } else {
+        setCameraState("ok", "restarted");
+      }
+    } catch {
+      setRestoreFailed(true);
+    } finally {
+      setRestoring(false);
+    }
+  }, [logIntegrity, setCameraState, startPart, stopPart, storageBackend, watchTrack]);
+
+  // The hidden preview used for frame sampling follows the current stream.
+  useEffect(() => {
+    const video = videoRef.current;
+    if (stage !== "recording" || !video || !mediaRef.current) return;
+    if (video.srcObject !== mediaRef.current) video.srcObject = mediaRef.current;
+    void video.play().catch(() => {});
+  }, [stage, streamVersion]);
+
+  // Every few seconds: is the track still there, and is the picture a real one?
+  useEffect(() => {
+    if (stage !== "recording") return;
+    let canvas: HTMLCanvasElement | null = null;
+    const check = () => {
+      if (stoppedRef.current) return;
+      const track = mediaRef.current?.getVideoTracks()[0];
+      if (!track || track.readyState === "ended") {
+        setCameraState("lost", "ended");
+        return;
+      }
+      if (cameraRef.current === "lost" || track.muted || document.hidden) return;
+      const video = videoRef.current;
+      if (!video || video.readyState < 2 || !video.videoWidth) return;
+      try {
+        canvas ??= document.createElement("canvas");
+        canvas.width = SAMPLE_W;
+        canvas.height = SAMPLE_H;
+        const ctx = canvas.getContext("2d", { willReadFrequently: true });
+        if (!ctx) return;
+        ctx.drawImage(video, 0, 0, SAMPLE_W, SAMPLE_H);
+        const verdict = coverRef.current.sample(isFrameBlank(ctx.getImageData(0, 0, SAMPLE_W, SAMPLE_H).data));
+        if (verdict === "covered") setCameraState("covered", "dark_frames");
+        else if (verdict === "uncovered" && cameraRef.current === "covered") setCameraState("ok", "picture_back");
+      } catch {
+        // A frame that cannot be read is not evidence of anything.
+      }
+    };
+    const timer = setInterval(check, FRAME_SAMPLE_MS);
+    const onDeviceChange = () => {
+      void navigator.mediaDevices
+        ?.enumerateDevices()
+        .then((devices) => {
+          const track = mediaRef.current?.getVideoTracks()[0];
+          if (!devices.some((d) => d.kind === "videoinput") || !track || track.readyState === "ended") {
+            if (!stoppedRef.current) setCameraState("lost", "device_removed");
+          }
+        })
+        .catch(() => {});
+    };
+    navigator.mediaDevices?.addEventListener?.("devicechange", onDeviceChange);
+    return () => {
+      clearInterval(timer);
+      navigator.mediaDevices?.removeEventListener?.("devicechange", onDeviceChange);
+    };
+  }, [stage, setCameraState]);
 
   // Allowed earlier on the "ready to begin" page: start by itself.
   useEffect(() => {
@@ -186,6 +365,7 @@ export function ProctoredAssessmentRunner({
       if (rotateTimerRef.current) clearInterval(rotateTimerRef.current);
       rotateTimerRef.current = null;
       stopPart();
+      detachTrackRef.current?.();
       mediaRef.current?.getTracks().forEach((t) => t.stop());
     };
     window.addEventListener("pagehide", stop);
@@ -214,6 +394,7 @@ export function ProctoredAssessmentRunner({
       new Promise<void>((r) => setTimeout(r, UPLOAD_TIMEOUT_MS)),
     ]);
 
+    detachTrackRef.current?.();
     mediaRef.current?.getTracks().forEach((t) => t.stop());
 
     // Nothing reached the server (local-only setting, unsupported browser, or
@@ -270,8 +451,32 @@ export function ProctoredAssessmentRunner({
     );
   }
 
+  const cameraBanner =
+    camera === "ok" ? null : (
+      <div role="alert" className="sticky top-0 z-40 border-b border-warning/40 bg-warning-soft px-4 py-3 text-sm font-medium text-warning">
+        <div className="mx-auto flex max-w-[1040px] flex-wrap items-center gap-3">
+          <Icon name="camera" className="h-4 w-4 shrink-0" />
+          <p className="min-w-0 flex-1">
+            {camera === "covered" ? text.gate.cameraCovered : text.gate.cameraOff}{" "}
+            {storageBackend === "supabase" ? text.gate.turnBackHint : text.gate.turnBackHintLocal}
+            {restoreFailed ? <span className="mt-1 block">{text.gate.restoreFailed}</span> : null}
+          </p>
+          <button type="button" onClick={restoreCamera} disabled={restoring} className={buttonClass({ size: "md", variant: "secondary" })}>
+            <Icon name="camera" className="h-4 w-4" />
+            {restoring ? text.gate.turningOn : text.gate.turnBackOn}
+          </button>
+        </div>
+      </div>
+    );
+
   return (
+    <>
+    {/* Hidden: only read for the covered-camera check, never shown or stored. */}
+    <video ref={videoRef} muted playsInline autoPlay aria-hidden className="sr-only" />
     <AssessmentRunner
+      logIntegrityAction={logIntegrityAction}
+      integrityBanner={cameraBanner}
+      onQuestionIndexChange={onQuestionIndexChange}
       caId={caId}
       title={title}
       description={description}
@@ -287,5 +492,6 @@ export function ProctoredAssessmentRunner({
       lang={lang}
       text={text.exam}
     />
+    </>
   );
 }

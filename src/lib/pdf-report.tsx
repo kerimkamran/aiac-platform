@@ -110,6 +110,8 @@ export type ReportData = {
   } | null;
   submittedAt: string | null;
   tabSwitchCount?: number;
+  // Camera turned off or covered during the session (live integrity events).
+  cameraLostCount?: number;
   competencies: { name: string; category: string; score: number; level: string }[];
   responses: { prompt: string; answer: string; score: number; rationale: string; needsReview?: boolean }[];
   // Candidates get their own copy without the AI rationale and review flags (plan v2, section 9).
@@ -243,6 +245,7 @@ export function CandidateReportDocument({ data }: { data: ReportData }) {
               {data.percentile !== null && data.percentile !== undefined ? c.peers(data.percentile, data.peerCount ?? 0, data.peerAvg ?? null) : ""}
               {data.boxLabel ? c.talentMatrix(data.boxLabel) : ""}
               {data.tabSwitchCount ? c.integrity(data.tabSwitchCount) : ""}
+              {data.cameraLostCount ? c.cameraIntegrity(data.cameraLostCount) : ""}
             </Text>
           </View>
         </View>

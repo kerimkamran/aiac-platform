@@ -93,10 +93,14 @@ export async function GET(req: Request) {
   type ReviewRow = { candidate_assessment_id: string; decision: string; comment: string; created_at: string; reviewer: { full_name: string } | null };
 
   const scoresByCa = new Map<string, ScoreRow[]>();
+  // Live integrity flags (0027): camera off/covered, and window switches,
+  // full-screen exits and pastes. Screen leaves stay in tabSwitches.
+  const integrityByCa = new Map<string, { camera: number; other: number }>();
+  const integrityOf = (caId: string) => integrityByCa.get(caId) ?? { camera: 0, other: 0 };
   const reviewsByCa = new Map<string, ReviewRow[]>();
 
   for (const idBatch of chunk(ids2, LOOKUP_CHUNK_SIZE)) {
-    const [{ data: scoreBatch }, { data: reviewBatch }] = await Promise.all([
+    const [{ data: scoreBatch }, { data: reviewBatch }, { data: integrityBatch }] = await Promise.all([
       supabase
         .from("candidate_competency_scores")
         .select("candidate_assessment_id, score, level, competencies(name, category)")
@@ -106,7 +110,14 @@ export async function GET(req: Request) {
         .select("candidate_assessment_id, decision, comment, created_at, reviewer:profiles!candidate_reviews_reviewer_id_fkey(full_name)")
         .in("candidate_assessment_id", idBatch)
         .order("created_at", { ascending: false }),
+      supabase.from("integrity_event_counts").select("candidate_assessment_id, kind, n").in("candidate_assessment_id", idBatch),
     ]);
+    for (const c of (integrityBatch || []) as { candidate_assessment_id: string; kind: string; n: number }[]) {
+      const cur = { ...integrityOf(c.candidate_assessment_id) };
+      if (c.kind === "camera_lost" || c.kind === "camera_covered") cur.camera += Number(c.n) || 0;
+      else if (["window_blur", "fullscreen_exit", "paste"].includes(c.kind)) cur.other += Number(c.n) || 0;
+      integrityByCa.set(c.candidate_assessment_id, cur);
+    }
     for (const s of (scoreBatch || []) as unknown as ScoreRow[]) {
       const arr = scoresByCa.get(s.candidate_assessment_id) || [];
       arr.push(s);
@@ -146,6 +157,8 @@ export async function GET(req: Request) {
     { header: h.leadership, key: "leadership", width: 16 },
     { header: h.functional, key: "functional", width: 18 },
     { header: h.tabSwitches, key: "tabSwitches", width: 16 },
+    { header: h.cameraOff, key: "cameraOff", width: 18 },
+    { header: h.otherFlags, key: "otherFlags", width: 20 },
     { header: h.invitedAt, key: "invitedAt", width: 18 },
     { header: h.submittedAt, key: "submittedAt", width: 18 },
     { header: h.decision, key: "decision", width: 22 },
@@ -175,6 +188,8 @@ export async function GET(req: Request) {
       leadership: categoryAvg(compRows, "Leadership"),
       functional: categoryAvg(compRows, "Functional"),
       tabSwitches: r.tab_switch_count || 0,
+      cameraOff: integrityOf(r.id).camera,
+      otherFlags: integrityOf(r.id).other,
       invitedAt: r.invited_at ? new Date(r.invited_at) : null,
       submittedAt: r.submitted_at ? new Date(r.submitted_at) : null,
       decision: latest?.decision ? (x.decision[latest.decision] ?? latest.decision) : "",

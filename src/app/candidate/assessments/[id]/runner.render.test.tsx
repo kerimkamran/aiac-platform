@@ -48,4 +48,22 @@ describe("exam screen", () => {
       expect(html).toContain(text.next);
     });
   }
+
+  it("shows a camera warning passed in by the camera wrapper", () => {
+    const html = renderToString(
+      <AssessmentRunner
+        caId="11111111-2222-3333-4444-555555555555"
+        title="Test"
+        description=""
+        deadlineMs={Date.now() + 600_000}
+        totalQuestions={2}
+        sections={sections}
+        submitAction={async () => undefined}
+        integrityBanner={<div role="alert">{en.candidate.gate.cameraOff}</div>}
+        lang="en"
+        text={en.candidate.exam}
+      />
+    );
+    expect(html).toContain("Your camera is off. This is recorded for the reviewer.");
+  });
 });
