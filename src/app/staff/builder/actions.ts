@@ -24,6 +24,7 @@ import { normalizePurpose as normalizePurposeKey } from "@/lib/purpose";
 import { prepareContext, type ContextItem, MAX_REFERENCE_FILES, REFERENCE_FILE_MAX_CHARS } from "@/lib/ai-context";
 import { MAX_COMPETENCIES } from "./new/types";
 import { sectionMinimumProblems } from "@/lib/publish-checks";
+import { parseOptionForm, toStoredOptions, type KeyOption } from "@/lib/answer-key";
 import { LEVELS, isLevelKey, includesLeadership, levelLabelFor, type LevelKey } from "@/lib/levels";
 
 export type AssessmentPurpose = "hiring" | "promotion" | "development";
@@ -123,16 +124,13 @@ export async function addQuestion(sectionId: string, assessmentId: string, formD
   if (!Number.isFinite(weight) || weight <= 0) fail("The weight must be a number above zero.");
 
   // Same rules as editing a question (BLD-X-01): a multiple-choice question
-  // needs two options with text and exactly one correct answer, and the letters
-  // are re-assigned after blanks are dropped.
-  let options: { key: string; text: string; correct: boolean }[] | null = null;
+  // needs two options with text, a score from 0 to 100 on each and exactly one
+  // worth 100 (the best answer); letters are re-assigned after blanks are dropped.
+  let options: KeyOption[] | null = null;
   if (questionType === "mcq") {
-    const texts = (formData.getAll("option_text") as string[]).map((t) => String(t).trim());
-    const correctIndex = Number(formData.get("correct_option"));
-    const kept = texts.map((text, index) => ({ text, correct: index === correctIndex })).filter((o) => o.text.length > 0);
-    if (kept.length < 2) fail("A multiple-choice question needs at least two options.");
-    if (kept.filter((o) => o.correct).length !== 1) fail("Mark exactly one option as correct, and make sure it has text.");
-    options = kept.map((o, i) => ({ key: optionKey(i), text: o.text, correct: o.correct }));
+    const parsed = parseOptionForm(optionFormFields(formData));
+    if (!parsed.ok) fail(parsed.error);
+    options = parsed.options;
   }
 
   const { data: last } = await supabase
@@ -426,7 +424,7 @@ async function insertGeneratedAssessment(
       return section.questions.map((q, qi) => {
         const options =
           q.type === "mcq" && q.options
-            ? q.options.map((o, oi) => ({ key: String.fromCharCode(65 + oi), text: o.text, correct: !!o.correct }))
+            ? toStoredOptions(q.options)
             : null;
         return {
           section_id: sectionId,
@@ -986,12 +984,20 @@ export async function setAssessmentArchived(assessmentId: string, archived: bool
 // Review tools (Phase 2)
 // ---------------------------------------------------------------------------
 
-function optionKey(index: number): string {
-  return String.fromCharCode(65 + index);
+// The option rows of the add/edit question forms, in order.
+function optionFormFields(formData: FormData) {
+  const all = (name: string) => (formData.getAll(name) as string[]).map((v) => String(v));
+  return {
+    texts: all("option_text"),
+    scores: all("option_score"),
+    failureTypes: all("option_failure_type"),
+    rationales: all("option_rationale"),
+  };
 }
 
 // Edits one question's prompt and, for multiple choice, its options and the
-// one correct answer. Blank options are dropped; the answer key is re-lettered.
+// graded answer key (a score per option, exactly one 100). Blank options are
+// dropped; the answer key is re-lettered.
 export async function updateQuestion(questionId: string, assessmentId: string, formData: FormData) {
   await requireStaff();
   const supabase = await createClient();
@@ -1008,16 +1014,11 @@ export async function updateQuestion(questionId: string, assessmentId: string, f
   const prompt = String(formData.get("prompt") || "").trim();
   if (prompt.length < 10) fail("A question needs a prompt of at least 10 characters.");
 
-  let options: { key: string; text: string; correct: boolean }[] | null = null;
+  let options: KeyOption[] | null = null;
   if (question.question_type === "mcq") {
-    const texts = (formData.getAll("option_text") as string[]).map((t) => String(t).trim());
-    const correctIndex = Number(formData.get("correct_option"));
-    const kept = texts
-      .map((text, index) => ({ text, correct: index === correctIndex }))
-      .filter((o) => o.text.length > 0);
-    if (kept.length < 2) fail("A multiple-choice question needs at least two options.");
-    if (kept.filter((o) => o.correct).length !== 1) fail("Mark exactly one option as correct, and make sure it has text.");
-    options = kept.map((o, i) => ({ key: optionKey(i), text: o.text, correct: o.correct }));
+    const parsed = parseOptionForm(optionFormFields(formData));
+    if (!parsed.ok) fail(parsed.error);
+    options = parsed.options;
   }
 
   const { error } = await supabase.from("questions").update({ prompt, options }).eq("id", questionId);
@@ -1101,7 +1102,7 @@ export async function regenerateOneQuestion(questionId: string, assessmentId: st
 
     const newOptions =
       result.question.type === "mcq" && result.question.options
-        ? result.question.options.map((o, i) => ({ key: optionKey(i), text: o.text, correct: !!o.correct }))
+        ? toStoredOptions(result.question.options)
         : null;
     const { error } = await supabase.from("questions").update({ prompt: result.question.prompt, options: newOptions }).eq("id", question!.id);
     if (error) throw new Error(error.message);
@@ -1154,7 +1155,7 @@ export async function createTranslatedVersion(assessmentId: string, formData: Fo
     id: string;
     question_type: string;
     prompt: string;
-    options: { key: string; text: string; correct?: boolean }[] | null;
+    options: KeyOption[] | null;
     weight: number;
     sequence: number;
     competency_id: string | null;
@@ -1251,7 +1252,9 @@ export async function createTranslatedVersion(assessmentId: string, formData: Fo
         const t = translated.questions[q.id];
         const options =
           q.question_type === "mcq" && q.options
-            ? q.options.map((o, oi) => ({ key: o.key, text: t?.options[oi] ?? o.text, correct: !!o.correct }))
+            ? // Only the text is translated: key, correct, score, failure
+              // type and the staff rationale are carried over unchanged.
+              q.options.map((o, oi) => ({ ...o, text: t?.options[oi] ?? o.text }))
             : null;
         return {
           section_id: newSections[i].id,

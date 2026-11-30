@@ -1,15 +1,16 @@
 // Phase-2 scoring engine.
 //
-// MCQ scoring no longer lives here -- it's graded entirely inside Postgres
-// (see submit_mcq_answer() in supabase/migrations/0012_secure_mcq_scoring.sql)
-// so the correct option never has to travel through this server-side code,
-// closing the leak the Phase-1 README flagged ("MCQ options JSON, including
-// the correct flag, readable by authenticated candidates via the API").
+// MCQ scoring does not live here: multiple-choice answers are graded on the
+// server in score-attempt.ts from the stored answer key (graded keys with
+// partial credit, src/lib/answer-key.ts). The key never reaches the browser
+// (get_runner_questions returns only each option's key and text);
+// submit_mcq_answer() from 0012 is revoked (0021).
 //
 // Free-text scoring is now real LLM-based grading (AIAC-SRS Part 4's
-// Product Vision), reusing the engine the assessment was generated with
-// (any engine the Super Admin added, called through callEngine in
-// ai-engine.ts; key read by get_engine_api_key_for_scoring()). If no engine is configured/enabled, or the call fails
+// Product Vision), using the engine the assessment was generated with, or the
+// current default engine when that one is switched off or removed
+// (pickScoringEngine in engine-config.ts; key read by
+// get_engine_api_key_for_scoring()). If no engine is configured/enabled, or the call fails
 // for any reason, scoring falls back to the original deterministic
 // heuristic rather than blocking the candidate's submission -- every
 // heuristic rationale still says so, and low-confidence scores are still

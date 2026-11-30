@@ -30,6 +30,8 @@ import { InlineFormError } from "@/components/InlineFormError";
 import { LEVELS, isLevelKey } from "@/lib/levels";
 import { buttonClass } from "@/components/ui/Button";
 import { SubmitButton } from "@/components/ui/SubmitButton";
+import { AnswerKeyList, OptionRowsFields } from "./AnswerKey";
+import type { KeyOption } from "@/lib/answer-key";
 
 const TOAST_SPECS: ToastSpec[] = [
   { param: "error", variant: "error" },
@@ -258,7 +260,7 @@ export default async function BuilderDetailPage({
           </form>
         ))}
         <p className="basis-full text-xs text-muted">
-          A translation keeps the same questions, options and correct answer, so candidates for the same vacancy get comparable tests. It is a new draft and needs its own review.
+          A translation keeps the same questions, options and answer key (scores and failure types), so candidates for the same vacancy get comparable tests. It is a new draft and needs its own review.
         </p>
       </Card>
 
@@ -322,7 +324,7 @@ export default async function BuilderDetailPage({
               id: string;
               question_type: string;
               prompt: string;
-              options: { key: string; text: string; correct?: boolean }[] | null;
+              options: KeyOption[] | null;
               weight: number;
               sequence: number;
             }[]).sort((a, b) => a.sequence - b.sequence);
@@ -442,15 +444,7 @@ export default async function BuilderDetailPage({
                           </form>
                         </div>
                       </div>
-                      {q.options && q.options.length > 0 && (
-                        <ul className="text-xs text-muted mt-2 grid sm:grid-cols-2 gap-1">
-                          {q.options.map((o) => (
-                            <li key={o.key} className={o.correct ? "text-good font-medium" : ""}>
-                              {o.key}. {o.text} {o.correct ? "✓" : ""}
-                            </li>
-                          ))}
-                        </ul>
-                      )}
+                      {q.options && q.options.length > 0 && <AnswerKeyList options={q.options} />}
                       {locked ? (
                         <p className="text-xs text-muted mt-2">Locked: candidates have started this assessment.</p>
                       ) : (
@@ -467,35 +461,7 @@ export default async function BuilderDetailPage({
                               rows={3}
                               className="w-full bg-surface border border-line-control rounded-xl px-3 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-accent"
                             />
-                            {q.question_type === "mcq" && (
-                              <fieldset className="space-y-2">
-                                <legend className="text-xs font-semibold text-muted mb-1">Options. Mark the one correct answer.</legend>
-                                {[0, 1, 2, 3].map((i) => {
-                                  const o = (q.options || [])[i];
-                                  const letter = String.fromCharCode(65 + i);
-                                  return (
-                                    <div key={i} className="flex items-center gap-2.5">
-                                      <input
-                                        type="radio"
-                                        name="correct_option"
-                                        value={i}
-                                        defaultChecked={!!o?.correct}
-                                        aria-label={`Option ${letter} is the correct answer`}
-                                        className="w-4 h-4 accent-[color:var(--brand)]"
-                                      />
-                                      <span className="text-xs font-semibold text-muted w-4">{letter}</span>
-                                      <input
-                                        name="option_text"
-                                        defaultValue={o?.text ?? ""}
-                                        aria-label={`Option ${letter}`}
-                                        placeholder={`Option ${letter}`}
-                                        className="flex-1 bg-surface border border-line-control rounded-xl px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-accent"
-                                      />
-                                    </div>
-                                  );
-                                })}
-                              </fieldset>
-                            )}
+                            {q.question_type === "mcq" && <OptionRowsFields idPrefix={`edit-${q.id}`} options={q.options} />}
                             <SubmitButton size="sm" pendingLabel="Saving…">
                               Save question
                             </SubmitButton>
@@ -546,21 +512,13 @@ export default async function BuilderDetailPage({
                       rows={2}
                       className="w-full bg-surface border border-line-control rounded-xl px-3 py-2.5 text-sm placeholder:text-muted focus:outline-none focus:ring-2 focus:ring-accent"
                     />
-                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
-                      {[0, 1, 2, 3].map((i) => (
-                        <input
-                          key={i}
-                          name="option_text"
-                          placeholder={`Option ${String.fromCharCode(65 + i)} (MCQ)`}
-                          className="bg-surface border border-line-control rounded-xl px-3 py-2 text-xs placeholder:text-muted focus:outline-none focus:ring-2 focus:ring-accent"
-                        />
-                      ))}
-                    </div>
+                    <details>
+                      <summary className="cursor-pointer text-xs font-semibold text-accent-dark list-none">Multiple choice: options and answer key</summary>
+                      <div className="mt-2">
+                        <OptionRowsFields idPrefix={`add-${section.id}`} />
+                      </div>
+                    </details>
                     <div className="flex flex-wrap items-center gap-x-5 gap-y-2 text-xs text-muted">
-                      <label className="flex items-center gap-2">
-                        Correct option (0 = A):
-                        <input name="correct_option" type="number" min={0} max={3} defaultValue={0} className="w-16 bg-surface border border-line-control rounded-lg px-2 py-1.5" />
-                      </label>
                       <label className="flex items-center gap-2">
                         Weight:
                         <input name="weight" type="number" min={1} defaultValue={1} className="w-16 bg-surface border border-line-control rounded-lg px-2 py-1.5" />

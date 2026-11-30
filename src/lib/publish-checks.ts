@@ -3,9 +3,11 @@
 // enforces the MCQ rules again, and publishAssessment() checks the
 // per-competency minimum (sectionMinimumProblems) before calling it.
 
+import { answerKeyProblem } from "@/lib/answer-key";
+
 export type PublishCheck = { label: string; ok: boolean; blocking: boolean };
 
-export type CheckQuestion = { question_type: string; options: { correct?: boolean; text: string }[] | null };
+export type CheckQuestion = { question_type: string; options: { correct?: boolean; text: string; score?: number }[] | null };
 export type CheckSection = {
   target_score: number | null;
   questions: CheckQuestion[];
@@ -34,8 +36,9 @@ export function publishChecks(input: { sections: CheckSection[] }): PublishCheck
   const questionCount = questions.length;
   const badMcq = questions.filter((q) => {
     if (q.question_type !== "mcq") return false;
-    const opts = (q.options || []).filter((o) => o.text && o.text.trim());
-    return opts.length < 2 || opts.filter((o) => o.correct).length !== 1;
+    // Same rule as publish_assessment() (0031): graded keys with exactly one
+    // best answer worth 100; legacy rows with one correct option still pass.
+    return answerKeyProblem(q.options) !== null;
   }).length;
   const thin = sections.filter((s) => s.competency_id && s.questions.length < MIN_QUESTIONS_PER_COMPETENCY_SECTION);
 
@@ -46,7 +49,7 @@ export function publishChecks(input: { sections: CheckSection[] }): PublishCheck
       blocking: true,
     },
     {
-      label: "Every multiple-choice question has at least two options and exactly one correct answer",
+      label: "Every multiple-choice question has at least two options, scores from 0 to 100 and exactly one best answer worth 100",
       ok: badMcq === 0,
       blocking: true,
     },

@@ -67,9 +67,12 @@ export function checkScoreChange(input: {
  * never names the correct option, because the candidate's own rows must not
  * reveal the answer key (retakes, item bank, parallel versions).
  */
-export function mcqRationale(selected: string | null, correct: boolean): string {
+export function mcqRationale(selected: string | null, scoreOrCorrect: number | boolean): string {
   if (selected === null || selected === "") return "No option selected; scored against the answer key.";
-  return correct
-    ? `Selected option ${selected}; matches the answer key.`
-    : `Selected option ${selected}; scored against the answer key.`;
+  // Graded keys (Batch 36): partial credit is named as such, but never which
+  // option is the best one or what any other option is worth.
+  const score = typeof scoreOrCorrect === "boolean" ? (scoreOrCorrect ? 100 : 0) : scoreOrCorrect;
+  if (score >= 100) return `Selected option ${selected}; matches the answer key.`;
+  if (score > 0) return `Selected option ${selected}; partial credit from the answer key.`;
+  return `Selected option ${selected}; scored against the answer key.`;
 }

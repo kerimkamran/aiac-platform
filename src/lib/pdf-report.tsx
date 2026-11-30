@@ -115,7 +115,17 @@ export type ReportData = {
   competencies: { name: string; category: string; score: number; level: string }[];
   // changedFrom/reviewerNote: set when a reviewer changed the score; the
   // report then prints the reviewer's reason, not the stale machine rationale.
-  responses: { prompt: string; answer: string; score: number; rationale: string; needsReview?: boolean; changedFrom?: number | null; reviewerNote?: string | null }[];
+  responses: {
+    prompt: string;
+    answer: string;
+    score: number;
+    rationale: string;
+    needsReview?: boolean;
+    changedFrom?: number | null;
+    reviewerNote?: string | null;
+    // Multiple choice, staff copy only: the chosen option and what it is worth.
+    choice?: { key: string; kind: "full" | "partial" | "none"; score: number } | null;
+  }[];
   // Candidates get their own copy without the AI rationale and review flags (plan v2, section 9).
   showAiRationale?: boolean;
   // The candidate's own copy (Batch 33): competency results only. Test items
@@ -291,6 +301,9 @@ export function CandidateReportDocument({ data }: { data: ReportData }) {
               {i + 1}. {r.prompt}
             </Text>
             <Text style={styles.questionAnswer}>{r.answer || c.noAnswer}</Text>
+            {showRationale && r.choice && (
+              <Text style={styles.questionAnswer}>{c.optionChosen(r.choice.key, r.choice.kind, r.choice.score)}</Text>
+            )}
             {showRationale && r.needsReview && <Text style={styles.needsReviewBadge}>{c.needsReview}</Text>}
             {showRationale && (
               <Text style={styles.rationale}>

@@ -148,3 +148,39 @@ export function engineDbErrorMessage(message: string | undefined | null): string
   if (m.includes("model")) return "The model id can't be empty or contain spaces.";
   return "The change couldn't be saved. Try again.";
 }
+
+// ---------------------------------------------------------------------------
+// Scoring fallback (Batch 36): when a test's engine is switched off or
+// removed, its open answers are scored by the current default engine before
+// the heuristic scorer is used.
+// ---------------------------------------------------------------------------
+
+// "test": the test's own engine; "default": the current default engine
+// because the test's engine is off, removed or has no key; "none": no usable
+// engine, so the heuristic scorer runs.
+export type ScoringEngineSource = "test" | "default" | "none";
+
+// Which engines to try, in order: the test's engine, then the default.
+// Duplicates and blanks are skipped.
+export function scoringEngineCandidates(testEngine: string | null | undefined, defaultEngine: string | null | undefined): string[] {
+  const out: string[] = [];
+  for (const k of [testEngine, defaultEngine]) {
+    const key = typeof k === "string" ? k.trim() : "";
+    if (key && !out.includes(key)) out.push(key);
+  }
+  return out;
+}
+
+// What scored an open answer, stored with it for staff (candidate_responses
+// is not readable by candidates since 0028).
+export function scoredWithLabel(
+  choice: { engineLabel: string | null; source: ScoringEngineSource },
+  usedHeuristic: boolean,
+  testEngine: string | null | undefined
+): string {
+  if (usedHeuristic || !choice.engineLabel || choice.source === "none") return "heuristic";
+  if (choice.source === "default") {
+    return `${choice.engineLabel} (default engine; the test's engine${testEngine ? ` "${testEngine}"` : ""} is off or removed)`;
+  }
+  return choice.engineLabel;
+}

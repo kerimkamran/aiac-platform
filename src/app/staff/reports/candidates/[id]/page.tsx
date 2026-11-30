@@ -10,6 +10,7 @@ import { IntegrityPanel } from "@/components/IntegrityPanel";
 import { ExtraTimeCard } from "@/components/ExtraTimeCard";
 import { Avatar, BenchmarkCard, Card, ExecutiveSummaryCard, Icon, ProgressBar, ScoreRing, ScoringDisclosure, StatusBadge, bandFor, categoryStyle } from "@/components/ui";
 import { checkNonsense } from "@/lib/nonsense";
+import { describeChoice } from "@/lib/answer-key";
 import { isUnreadByAi, readableRationale } from "@/lib/scoring";
 import { MIN_REASON_LENGTH, MAX_REASON_LENGTH, canChangeScore, isAutoScored, isScoreAdmin } from "@/lib/score-change";
 import { RadarChart } from "@/components/charts";
@@ -124,7 +125,7 @@ export default async function CandidateReviewPage({
       .eq("candidate_assessment_id", id),
     supabase
       .from("candidate_responses")
-      .select("id, response_text, selected_option, score, ai_rationale, needs_review, questions(prompt, question_type, options, competencies(name))")
+      .select("id, response_text, selected_option, score, ai_rationale, needs_review, scored_with, questions(prompt, question_type, options, competencies(name))")
       .eq("candidate_assessment_id", id)
       // A stable order, so "Answer 3 of 8" and "next answer to check" agree
       // with reviewAnswer()'s own ordering.
@@ -221,10 +222,11 @@ export default async function CandidateReviewPage({
     score: number;
     ai_rationale: string;
     needs_review: boolean | null;
+    scored_with: string | null;
     questions: {
       prompt: string;
       question_type: string;
-      options: { key: string; text: string }[] | null;
+      options: { key: string; text: string; correct?: boolean; score?: number }[] | null;
       competencies: { name: string } | null;
     } | null;
   }[];
@@ -578,12 +580,25 @@ export default async function CandidateReviewPage({
                       <span className="font-semibold text-foreground" {...contentLangAttr}>
                         {r.selected_option}. {r.questions?.options?.find((o) => o.key === r.selected_option)?.text ?? "—"}
                       </span>
+                      {(() => {
+                        // Graded key (Batch 36): what the chosen option is worth.
+                        const choice = describeChoice(r.questions?.options, r.selected_option);
+                        if (!choice) return null;
+                        const credit = fillText(
+                          choice.kind === "full" ? t.creditFull : choice.kind === "partial" ? t.creditPartial : t.creditNone,
+                          { score: choice.score }
+                        );
+                        return <span className="block text-xs mt-1">{fillText(t.optionChosen, { key: choice.key, credit })}</span>;
+                      })()}
                     </p>
                   )}
                   <p className="text-xs text-muted leading-relaxed flex items-start gap-2">
                     <Icon name="wand" className="w-3.5 h-3.5 shrink-0 mt-0.5 text-accent-dark" />
                     {readableRationale(r.ai_rationale)}
                   </p>
+                  {r.scored_with && r.questions?.question_type !== "mcq" && (
+                    <p className="text-xs text-muted mt-1 ml-5">{fillText(t.scoredWith, { engine: r.scored_with })}</p>
+                  )}
                   {(changesByResponse.get(r.id)?.length ?? 0) > 0 && (
                     <div className="mt-3">
                       <p className="text-xs font-semibold text-foreground mb-1">{t.changeHistory}</p>

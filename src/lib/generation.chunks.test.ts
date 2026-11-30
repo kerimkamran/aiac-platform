@@ -36,7 +36,12 @@ const modelJson = (codes: string[], per: number) =>
     sections: codes.map((code) => ({
       competencyCode: code,
       questions: [
-        { type: "mcq", prompt: "Pick one", options: [{ text: "Alpha plan", correct: true }, { text: "Bravo plan" }, { text: "Charlie plan" }, { text: "Delta plan" }] },
+        { type: "mcq", prompt: "Pick one", options: [
+          { text: "Alpha plan", score: 100, rationale: "Best." },
+          { text: "Bravo plan", score: 60, failure_type: "near_miss", rationale: "Close." },
+          { text: "Charlie plan", score: 20, failure_type: "abdication", rationale: "Weak." },
+          { text: "Delta plan", score: 0, failure_type: "rule_breach", rationale: "Wrong." },
+        ] },
         ...Array.from({ length: per - 1 }, (_, i) => ({ type: "text", prompt: `Describe situation ${i} for ${code}` })),
       ],
     })),

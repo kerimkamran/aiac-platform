@@ -1,6 +1,7 @@
 import "server-only";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { isEngineProvider, normalizeExtra, type EngineConfig } from "@/lib/ai-engine";
+import { scoringEngineCandidates, type ScoringEngineSource } from "@/lib/engine-rules";
 
 // Loads one engine's settings and its decrypted key together, on the server,
 // with the service-role client. generation_engines is readable only by the
@@ -34,6 +35,26 @@ export function engineConfigFromRow(row: EngineRow): EngineConfig | null {
 }
 
 export type LoadedEngine = { config: EngineConfig; apiKey: string };
+
+export type ScoringEngineChoice = {
+  loaded: LoadedEngine | null;
+  source: ScoringEngineSource;
+};
+
+// Picks the engine that scores a test's open answers. When the test's engine
+// was switched off or removed, the current default enabled engine is used
+// before falling back to the heuristic scorer.
+export async function pickScoringEngine(admin: SupabaseClient, testEngine: string | null | undefined): Promise<ScoringEngineChoice> {
+  const { data } = await admin.from("app_settings").select("value").eq("key", "ai").maybeSingle();
+  const model = (data?.value as { model?: unknown } | null)?.model;
+  const defaultEngine = typeof model === "string" ? model : "claude";
+  const keys = scoringEngineCandidates(testEngine, defaultEngine);
+  for (const key of keys) {
+    const loaded = await loadEngineConfig(admin, key);
+    if (loaded) return { loaded, source: key === (testEngine || "").trim() ? "test" : "default" };
+  }
+  return { loaded: null, source: "none" };
+}
 
 export async function loadEngineConfig(
   admin: SupabaseClient,

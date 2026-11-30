@@ -8,6 +8,7 @@ import { readableRationale } from "@/lib/scoring";
 import { getT } from "@/i18n/server";
 import { pdfLang } from "@/lib/pdf-copy";
 import { candidateReportReady } from "@/lib/result-release";
+import { describeChoice } from "@/lib/answer-key";
 
 export const runtime = "nodejs";
 
@@ -131,7 +132,7 @@ export async function GET(req: Request, { params }: { params: Promise<{ id: stri
         })
       : null;
 
-  type QOpt = { key: string; text: string };
+  type QOpt = { key: string; text: string; correct?: boolean; score?: number };
   // Reviewer-only content never goes into a candidate's copy: the talent-matrix
   // placement, the recruiter summary, the integrity note, peer comparison and
   // reviewer comments.
@@ -176,6 +177,7 @@ export async function GET(req: Request, { params }: { params: Promise<{ id: stri
         needsReview: !!r.needs_review,
         changedFrom: changed ? Number(r.ai_score) : null,
         reviewerNote: changed ? r.reviewer_note! : null,
+        choice: !isCandidate && r.questions?.question_type === "mcq" ? describeChoice(r.questions?.options, r.selected_option) : null,
       };
     }),
     decisions: !reviewerView ? [] : ((reviews || []) as unknown as { decision: string; comment: string; created_at: string; reviewer: { full_name: string } | null }[]).map(

@@ -1,8 +1,16 @@
 import { describe, expect, it } from "vitest";
 import { shapeGenerated, validateGenerated } from "./generation";
 
-const four = (correctIndex: number | null) =>
-  ["A", "B", "C", "D"].map((t, i) => ({ text: `option ${t}`, correct: i === correctIndex }));
+// A graded key that meets the standard: one 100, one runner-up, two weak,
+// distinct failure types, a rationale on each. `bestIndex` null = no 100.
+const SCORES = [100, 60, 20, 0];
+const FAILS = [undefined, "near_miss", "abdication", "rule_breach"];
+const four = (bestIndex: number | null) =>
+  ["A", "B", "C", "D"].map((t, i) => {
+    const slot = bestIndex === null ? (i === 0 ? 1 : i) : i === bestIndex ? 0 : i === 0 ? bestIndex : i;
+    const score = bestIndex === null && i === 0 ? 70 : SCORES[slot];
+    return { text: `option ${t}`, score, failure_type: score === 100 ? undefined : FAILS[slot] ?? "surface_trap", rationale: `Why ${t}.` };
+  });
 
 describe("validateGenerated", () => {
   it("keeps a well-formed MCQ and never marks an option correct on its own", () => {
@@ -21,7 +29,7 @@ describe("validateGenerated", () => {
     });
     expect(assessment.sections).toHaveLength(0);
     expect(report.droppedQuestions).toBe(1);
-    expect(report.droppedReasons[0]).toMatch(/exactly one correct/);
+    expect(report.droppedReasons[0]).toMatch(/exactly one best option/);
   });
 
   it("drops an MCQ with three options", () => {
@@ -33,7 +41,7 @@ describe("validateGenerated", () => {
   });
 
   it("drops an MCQ with two correct answers", () => {
-    const opts = four(0).map((o, i) => (i === 1 ? { ...o, correct: true } : o));
+    const opts = four(0).map((o, i) => (i === 1 ? { ...o, score: 100, failure_type: undefined } : o));
     const { report } = validateGenerated({
       sections: [{ competencyCode: "C1", questions: [{ type: "mcq", prompt: "Q?", options: opts }] }],
     });
