@@ -7,22 +7,31 @@ import { normalizePurpose } from "@/lib/purpose";
 import { readableRationale } from "@/lib/scoring";
 import { getT } from "@/i18n/server";
 import { pdfLang } from "@/lib/pdf-copy";
+import { candidateReportReady } from "@/lib/result-release";
 
 export const runtime = "nodejs";
 
-export async function GET(_req: Request, { params }: { params: Promise<{ id: string }> }) {
+// The button is a plain link, so every failure goes back to a page with a
+// readable, translated message, never raw JSON (Batch 33, UAT U6b).
+function back(req: Request, path: string) {
+  return NextResponse.redirect(new URL(path, req.url), 303);
+}
+
+export async function GET(req: Request, { params }: { params: Promise<{ id: string }> }) {
   const { id } = await params;
   const supabase = await createClient();
 
   const {
     data: { user },
   } = await supabase.auth.getUser();
-  if (!user) return NextResponse.json({ error: "Not authenticated" }, { status: 401 });
+  if (!user) return back(req, `/login?next=${encodeURIComponent(`/report/${id}/pdf`)}`);
 
   const { data: viewer } = await supabase.from("profiles").select("role").eq("id", user.id).maybeSingle();
   const viewerIsCandidateRole = viewer?.role === "candidate";
+  const { lang: viewerLang, t: viewerDict } = await getT();
+  const staffBack = (msg: string) => back(req, `/staff/reports/candidates/${id}?error=${encodeURIComponent(msg)}`);
 
-  const { data: ca } = await supabase
+  const { data: ca, error: caError } = await supabase
     .from("candidate_assessments")
     .select(
       "id, assessment_id, candidate_id, status, overall_score, submitted_at, tab_switch_count, feedback_released_at, candidate:profiles!candidate_assessments_candidate_id_fkey(full_name, email, department), assessments(title, vacancy_title, purpose)"
@@ -31,7 +40,13 @@ export async function GET(_req: Request, { params }: { params: Promise<{ id: str
     .single();
 
   // RLS (candidate own / staff) already scoped the row away if unauthorized.
-  if (!ca) return NextResponse.json({ error: "Not found or not authorized" }, { status: 404 });
+  if (caError && caError.code !== "PGRST116") {
+    console.error("[report pdf] could not load attempt", id, caError);
+  }
+  if (!ca) {
+    if (viewerIsCandidateRole) return back(req, "/candidate/results");
+    return back(req, `/staff/reports/candidates?error=${encodeURIComponent(viewerDict.staff.report.pdfFailed)}`);
+  }
   // Anyone looking at their own test gets the candidate copy, whatever their role
   // (a staff member taking an internal test is a candidate for that test) (CAN-B-21).
   const isCandidate = viewerIsCandidateRole || ca.candidate_id === user.id;
@@ -39,10 +54,10 @@ export async function GET(_req: Request, { params }: { params: Promise<{ id: str
   // A candidate only gets the report once a person has reviewed it, and that
   // copy leaves out the AI rationale (plan v2, section 9, item 2). Row access
   // alone was not enough to stop an early download.
-  // It also waits for HR to release the feedback (E-09), the same gate as the
-  // results page, and it carries only what the candidate may see there.
-  if (isCandidate && (ca.status !== "reviewed" || !ca.feedback_released_at)) {
-    return NextResponse.json({ error: "Your report is available once it has been reviewed and released." }, { status: 403 });
+  // It also waits for HR to release the result (E-09). The result page uses
+  // the same helper to decide whether to show the button at all.
+  if (isCandidate && !candidateReportReady(ca)) {
+    return back(req, `/candidate/results/${id}?pdf=pending`);
   }
 
   const candidate = ca.candidate as unknown as { full_name: string; email: string; department: string | null } | null;
@@ -75,11 +90,10 @@ export async function GET(_req: Request, { params }: { params: Promise<{ id: str
       .from("candidate_competency_scores")
       .select("score, level, competencies(name, category)")
       .eq("candidate_assessment_id", id),
-    // A candidate reads only the answer and its final score, through
-    // my_result_responses() (0028): their rows carry the rationale, the AI
-    // score and the reviewer's note, which are staff-only.
+    // The candidate copy carries competency results only (Batch 33): test
+    // items are staff-only, so their answers are not read at all.
     isCandidate
-      ? supabase.rpc("my_result_responses", { p_candidate_assessment_id: id })
+      ? Promise.resolve({ data: [] })
       : supabase
           .from("candidate_responses")
           .select("response_text, selected_option, score, ai_rationale, ai_score, reviewer_note, needs_review, questions(prompt, question_type, options)")
@@ -104,7 +118,6 @@ export async function GET(_req: Request, { params }: { params: Promise<{ id: str
     boxLabel = talentBoxFor(ca.overall_score, potential).label;
   }
 
-  const { lang: viewerLang, t: viewerDict } = await getT();
   const executiveSummary =
     ca.overall_score !== null && competencyLines.length > 0
       ? buildExecutiveSummary({
@@ -170,11 +183,18 @@ export async function GET(_req: Request, { params }: { params: Promise<{ id: str
     ),
     generatedAt: new Date().toISOString(),
     showAiRationale: !isCandidate,
+    candidateCopy: isCandidate,
     // The fixed wording follows the language the downloader uses Vantage in.
     lang: pdfLang(viewerLang),
   };
 
-  const buffer = await renderToBuffer(<CandidateReportDocument data={data} />);
+  let buffer: Buffer;
+  try {
+    buffer = await renderToBuffer(<CandidateReportDocument data={data} />);
+  } catch (e) {
+    console.error("[report pdf] render failed", id, e);
+    return isCandidate ? back(req, `/candidate/results/${id}?pdf=failed`) : staffBack(viewerDict.staff.report.pdfFailed);
+  }
 
   const filename = `${(candidate?.full_name || "candidate").replace(/[^a-z0-9]+/gi, "-").toLowerCase()}-report.pdf`;
 

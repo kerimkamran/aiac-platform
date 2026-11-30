@@ -5,12 +5,13 @@ import { DECISION_OPTIONS, normalizePurpose } from "@/lib/purpose";
 import { createClient } from "@/lib/supabase/server";
 import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
-import { requireRole, STAFF_ROLES, logAudit, logAuditOrThrow } from "@/lib/authz";
+import { requireRole, STAFF_ROLES, getSessionProfile, logAudit, logAuditOrThrow } from "@/lib/authz";
 import { SCORE_ADMIN_ROLES, canChangeScore, checkScoreChange } from "@/lib/score-change";
 import { clampExtra } from "@/lib/exam-time";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { recomputeTotals } from "@/lib/score-attempt";
-import { pickLang } from "@/lib/email";
+import { emailConfigured, pickLang, resultPath, resultReadyEmail, resultReadyNotice, sendEmail } from "@/lib/email";
+import { canReleaseResult, releaseOutcome } from "@/lib/result-release";
 
 export async function submitReview(candidateAssessmentId: string, formData: FormData) {
   await requireRole(...STAFF_ROLES);
@@ -196,34 +197,92 @@ export async function deleteProctoringRecording(candidateAssessmentId: string, r
 // Admin-only: this is a deliberate, auditable act -- candidates always see
 // their scores once reviewed, but the growth-framed feedback narrative only
 // appears after an admin decides the process is complete.
+// Release the result to the candidate and tell them (Batch 33, UAT U6).
+// One click: sets feedback_released_at (which unlocks the full report), sends
+// an in-app notice and the "Your result is ready" email in the test's
+// language, then tells the admin exactly what happened. The message never
+// says what was decided. Admins only (hr_admin, org_admin, system_admin,
+// matching is_admin_role() and the database trigger from 0028). Pressing it
+// again after a release sends the notice again without changing the date.
 export async function releaseFeedback(candidateAssessmentId: string) {
+  const back = `/staff/reports/candidates/${candidateAssessmentId}`;
+  const profile = await getSessionProfile();
+  if (!profile) redirect("/login");
+  if (profile.status !== "active" || !canReleaseResult(profile.role)) {
+    redirect(`${back}?error=` + encodeURIComponent("Only an HR admin can release a result."));
+  }
   const supabase = await createClient();
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
-  if (!user) redirect("/login");
-  const { data: profile } = await supabase.from("profiles").select("role").eq("id", user.id).single();
-  if (!profile || !["hr_admin", "system_admin"].includes(profile.role)) {
-    redirect(`/staff/reports/candidates/${candidateAssessmentId}?error=` + encodeURIComponent("Only admins can release feedback."));
-  }
 
-  const { error } = await supabase
+  const { data: ca, error: loadError } = await supabase
     .from("candidate_assessments")
-    .update({ feedback_released_at: new Date().toISOString() })
-    .eq("id", candidateAssessmentId);
-
-  if (error) {
-    redirect(`/staff/reports/candidates/${candidateAssessmentId}?error=` + encodeURIComponent(error.message));
+    .select(
+      "status, candidate_id, feedback_released_at, candidate:profiles!candidate_assessments_candidate_id_fkey(full_name, email), assessments(title, content_language)"
+    )
+    .eq("id", candidateAssessmentId)
+    .maybeSingle();
+  if (loadError) console.error("[release] could not load attempt", candidateAssessmentId, loadError);
+  if (!ca) redirect(`${back}?error=` + encodeURIComponent("This result could not be found."));
+  if (ca!.status !== "reviewed") {
+    redirect(`${back}?error=` + encodeURIComponent("Record a decision before releasing the result."));
   }
+
+  const firstRelease = !ca!.feedback_released_at;
+  if (firstRelease) {
+    const { error } = await supabase
+      .from("candidate_assessments")
+      .update({ feedback_released_at: new Date().toISOString() })
+      .eq("id", candidateAssessmentId);
+    if (error) redirect(`${back}?error=` + encodeURIComponent("The result was not released: " + error.message));
+  }
+
+  const candidate = ca!.candidate as unknown as { full_name: string | null; email: string | null } | null;
+  const test = ca!.assessments as unknown as { title: string | null; content_language: string | null } | null;
+  const lang = pickLang(test?.content_language);
+  const title = test?.title || "Vantage";
+
+  const notice = resultReadyNotice({ lang, title });
+  const { error: noticeErr } = await supabase.rpc("notify_user", {
+    p_user_id: ca!.candidate_id,
+    p_title: notice.title,
+    p_body: notice.body,
+    p_link: resultPath(candidateAssessmentId),
+  });
+  const noticeError = noticeErr ? noticeErr.message : null;
+
+  const configured = emailConfigured();
+  let emailError: string | null = null;
+  if (configured) {
+    if (!candidate?.email) {
+      emailError = "the candidate has no email address";
+    } else {
+      emailError = await sendEmail({
+        to: candidate.email,
+        ...resultReadyEmail({ lang, name: candidate.full_name || "", title, id: candidateAssessmentId }),
+      });
+    }
+  }
+  const outcome = releaseOutcome({ emailConfigured: configured, emailError });
 
   await logAudit({
     module: "reports",
-    action: "feedback_released",
+    action: firstRelease ? "feedback_released" : "result_notice_resent",
     targetId: candidateAssessmentId,
-    details: { candidate_assessment_id: candidateAssessmentId },
+    targetUserId: ca!.candidate_id,
+    details: {
+      candidate_assessment_id: candidateAssessmentId,
+      email: outcome,
+      email_error: emailError,
+      email_language: lang,
+      in_app_notice: noticeError ? "failed" : "sent",
+      in_app_error: noticeError,
+    },
   });
 
-  revalidatePath(`/staff/reports/candidates/${candidateAssessmentId}`);
+  revalidatePath(back);
+  const qs = new URLSearchParams({ released: outcome });
+  if (emailError) qs.set("mailError", emailError.slice(0, 300));
+  if (noticeError) qs.set("noticeError", noticeError.slice(0, 300));
+  redirect(`${back}?${qs.toString()}#release`);
 }
 
 // Extra time for one candidate (Clear Horizon D4, migration 0018). Staff only;
@@ -404,44 +463,6 @@ export async function reviewAnswer(candidateAssessmentId: string, responseId: st
       encodeURIComponent(next ? `${message} Next answer below.` : `${message} All answers are checked.`) +
       (next ? `#answer-${next.id}` : "#decision")
   );
-}
-
-// F6: after a decision, the reviewer chooses whether to tell the candidate.
-// The message is neutral on purpose -- it says the assessment has been
-// reviewed, never what was decided -- and is written in the test's language.
-const REVIEWED_NOTE = {
-  en: { title: (t: string) => `Your assessment has been reviewed: ${t}`, body: "The team has finished reviewing your answers. Sign in to see your next steps." },
-  az: { title: (t: string) => `Qiymətləndirməniz nəzərdən keçirildi: ${t}`, body: "Komanda cavablarınızı nəzərdən keçirdi. Növbəti addımları görmək üçün daxil olun." },
-  ru: { title: (t: string) => `Ваша оценка рассмотрена: ${t}`, body: "Команда завершила рассмотрение ваших ответов. Войдите, чтобы узнать дальнейшие шаги." },
-} as const;
-
-export async function tellCandidateReviewed(candidateAssessmentId: string) {
-  await requireRole(...STAFF_ROLES);
-  const supabase = await createClient();
-  const back = `/staff/reports/candidates/${candidateAssessmentId}`;
-
-  const { data: ca } = await supabase
-    .from("candidate_assessments")
-    .select("status, candidate_id, assessments(title, content_language)")
-    .eq("id", candidateAssessmentId)
-    .maybeSingle();
-  if (!ca || ca.status !== "reviewed") {
-    redirect(`${back}?error=` + encodeURIComponent("Record a decision before telling the candidate."));
-  }
-  const test = ca!.assessments as unknown as { title: string | null; content_language: string | null } | null;
-  const copy = REVIEWED_NOTE[pickLang(test?.content_language)];
-  const title = test?.title || "Vantage";
-
-  const { error } = await supabase.rpc("notify_user", {
-    p_user_id: ca!.candidate_id,
-    p_title: copy.title(title),
-    p_body: copy.body,
-    p_link: "/candidate",
-  });
-  if (error) redirect(`${back}?error=` + encodeURIComponent("The candidate could not be told: " + error.message));
-
-  await logAudit({ module: "reports", action: "candidate_told_reviewed", targetId: candidateAssessmentId, targetUserId: ca!.candidate_id, details: {} });
-  redirect(`${back}?told=1`);
 }
 
 // Live integrity flags (Batch 31): the events of one attempt and its status,

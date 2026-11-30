@@ -1,7 +1,9 @@
 import { createClient } from "@/lib/supabase/server";
 import Link from "next/link";
 import { notFound } from "next/navigation";
-import { submitReview, deleteProctoringRecording, requestManagerSignoff, releaseFeedback, setExtraTime, setDeadline, reviewAnswer, tellCandidateReviewed, getIntegrityEvents } from "./actions";
+import { submitReview, deleteProctoringRecording, requestManagerSignoff, releaseFeedback, setExtraTime, setDeadline, reviewAnswer, getIntegrityEvents } from "./actions";
+import { canReleaseResult, isReleaseOutcome, releaseOutcomeMessage } from "@/lib/result-release";
+import { ToastFromParams, type ToastSpec } from "@/components/Toaster";
 import { IntegrityPanel } from "@/components/IntegrityPanel";
 import { ExtraTimeCard } from "@/components/ExtraTimeCard";
 import { Avatar, BenchmarkCard, Card, ExecutiveSummaryCard, Icon, ProgressBar, ScoreRing, ScoringDisclosure, StatusBadge, bandFor, categoryStyle } from "@/components/ui";
@@ -24,15 +26,20 @@ import { bandLabelFor } from "@/components/ui";
 
 const LOCALE = { en: "en-GB", az: "az-Latn-AZ", ru: "ru-RU" } as const;
 
+const TOAST_SPECS: ToastSpec[] = [
+  { param: "error", variant: "error" },
+  { param: "added", variant: "success" },
+];
+
 export default async function CandidateReviewPage({
   params,
   searchParams,
 }: {
   params: Promise<{ id: string }>;
-  searchParams: Promise<{ decided?: string; told?: string; conflictBy?: string; conflictAs?: string; conflictDecision?: string; conflictComment?: string }>;
+  searchParams: Promise<{ decided?: string; released?: string; mailError?: string; noticeError?: string; conflictBy?: string; conflictAs?: string; conflictDecision?: string; conflictComment?: string }>;
 }) {
   const { id } = await params;
-  const { decided, told, conflictBy, conflictAs, conflictDecision, conflictComment } = await searchParams;
+  const { decided, released, mailError, noticeError, conflictBy, conflictAs, conflictDecision, conflictComment } = await searchParams;
   // STF-B-12: stamped now, sent back unchanged by the decision form, so the
   // server action can tell whether someone else decided after this render.
   const loadedAtMs = nowMs();
@@ -49,11 +56,12 @@ export default async function CandidateReviewPage({
   const { data: viewerProfile } = viewer
     ? await supabase.from("profiles").select("role").eq("id", viewer.id).maybeSingle()
     : { data: null };
-  const viewerIsAdmin = !!viewerProfile && ["hr_admin", "system_admin"].includes(viewerProfile.role);
   // Batch 32: hr_admin, org_admin and system_admin may change a
   // multiple-choice score and delete recordings; other staff may not.
   const viewerRole = (viewerProfile?.role as string | undefined) ?? null;
   const viewerIsScoreAdmin = isScoreAdmin(viewerRole);
+  // Batch 33: hr_admin, org_admin and system_admin release results.
+  const viewerCanRelease = canReleaseResult(viewerRole);
 
   const { data: ca } = await supabase
     .from("candidate_assessments")
@@ -308,6 +316,7 @@ export default async function CandidateReviewPage({
 
   return (
     <div className="px-6 lg:px-10 py-8 max-w-[1280px] mx-auto print-page">
+      <ToastFromParams specs={TOAST_SPECS} />
       <Link
         href="/staff/reports/candidates"
         className="inline-flex items-center gap-1.5 text-sm text-muted hover:text-foreground mb-5 font-medium no-print"
@@ -357,14 +366,22 @@ export default async function CandidateReviewPage({
           ) : (
             <span>{t.nobodyWaiting}</span>
           )}
-          <form action={tellCandidateReviewed.bind(null, id)} className="mt-3 flex flex-wrap items-center gap-3">
-            <span className="text-sm font-semibold text-foreground">{t.tellQuestion}</span>
-            <button className={buttonClass({ size: "sm", variant: "secondary" })}>{t.tellYes}</button>
-            <span className="text-xs text-muted">{t.tellNote}</span>
-          </form>
+          <p className="mt-3 text-sm">
+            {viewerCanRelease ? (
+              <a href="#release" className="font-semibold underline">
+                {t.releaseAfterDecisionAdmin}
+              </a>
+            ) : (
+              t.releaseAfterDecisionStaff
+            )}
+          </p>
         </Callout>
       ) : null}
-      {told ? <Callout tone="good" title={t.told} className="mb-6 no-print" /> : null}
+      {isReleaseOutcome(released) ? (
+        <Callout tone={released === "sent" && !noticeError ? "good" : "warning"} role="status" className="mb-6 no-print">
+          {releaseOutcomeMessage(released, t, mailError, noticeError)}
+        </Callout>
+      ) : null}
 
       <a href="#decision" className="lg:hidden inline-flex items-center min-h-11 text-sm font-semibold underline mb-4 no-print">
         {t.goToDecision}
@@ -1008,26 +1025,24 @@ export default async function CandidateReviewPage({
         })()}
       </Card>
 
-      {viewerIsAdmin && ca.status === "reviewed" && (
-        <Card className="p-6 mt-5 no-print">
-          <div className="flex flex-wrap items-center justify-between gap-4">
-            <div>
-              <p className="text-sm font-bold text-foreground mb-1">{t.feedbackTitle}</p>
-              <p className="text-xs text-muted max-w-xl">
-                {ca.feedback_released_at
-                  ? fillText(t.feedbackReleased, { date: new Date(ca.feedback_released_at).toLocaleString(locale) })
-                  : t.feedbackNotReleased}
-              </p>
-            </div>
-            {!ca.feedback_released_at && (
-              <form action={releaseFeedback.bind(null, id)}>
-                <button className={buttonClass({ size: "md" })}>
-                  <Icon name="send" className="w-4 h-4" />
-                  {t.releaseFeedback}
-                </button>
-              </form>
-            )}
-          </div>
+      {ca.status === "reviewed" && (
+        <Card id="release" className="p-6 mt-5 no-print scroll-mt-6">
+          <p className="text-sm font-bold text-foreground mb-1">{t.feedbackTitle}</p>
+          <p className="text-xs text-muted mb-4">
+            {ca.feedback_released_at
+              ? fillText(t.feedbackReleased, { date: new Date(ca.feedback_released_at).toLocaleString(locale) })
+              : viewerCanRelease
+                ? t.feedbackNotReleased
+                : t.feedbackWaiting}
+          </p>
+          {viewerCanRelease && (
+            <form action={releaseFeedback.bind(null, id)}>
+              <SubmitButton size="md" variant={ca.feedback_released_at ? "secondary" : "primary"} pendingLabel={t.saving}>
+                <Icon name="send" className="w-4 h-4" />
+                {ca.feedback_released_at ? t.resendNotice : t.releaseFeedback}
+              </SubmitButton>
+            </form>
+          )}
         </Card>
       )}
       {nextWaiting && !decided && (

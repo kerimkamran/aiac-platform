@@ -118,6 +118,9 @@ export type ReportData = {
   responses: { prompt: string; answer: string; score: number; rationale: string; needsReview?: boolean; changedFrom?: number | null; reviewerNote?: string | null }[];
   // Candidates get their own copy without the AI rationale and review flags (plan v2, section 9).
   showAiRationale?: boolean;
+  // The candidate's own copy (Batch 33): competency results only. Test items
+  // are staff-only, so the Response Detail section is left out entirely.
+  candidateCopy?: boolean;
   decisions: { decision: string; comment: string; reviewer: string; createdAt: string }[];
   generatedAt: string;
   // Language of the fixed wording; the downloader's own language (Batch 29).
@@ -277,10 +280,12 @@ export function CandidateReportDocument({ data }: { data: ReportData }) {
           </View>
         ))}
 
+        {!data.candidateCopy && (
         <Text style={styles.sectionTitle} break>
           {c.responseDetail}
         </Text>
-        {data.responses.map((r, i) => (
+        )}
+        {!data.candidateCopy && data.responses.map((r, i) => (
           <View key={i} style={styles.questionBlock} wrap={false}>
             <Text style={styles.questionPrompt}>
               {i + 1}. {r.prompt}

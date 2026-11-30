@@ -48,6 +48,11 @@ type Copy = {
   assignedBody: (name: string, t: string, due: string | null) => string;
   reminderSubject: (t: string) => string;
   reminderBody: (name: string, t: string, due: string) => string;
+  // "Your result is ready" (Batch 33). Neutral on purpose: never says what was decided.
+  resultSubject: (t: string) => string;
+  resultBody: (name: string, t: string) => string;
+  resultNotice: string;
+  resultButton: string;
   button: string;
   footer: string;
 };
@@ -58,6 +63,10 @@ const COPY: Record<Lang, Copy> = {
     assignedBody: (n, t, d) => `Hello ${n}, you have been asked to take "${t}".${d ? ` Please finish by ${d}.` : ""} You can start whenever you are ready.`,
     reminderSubject: (t) => `Reminder: ${t} is due soon`,
     reminderBody: (n, t, d) => `Hello ${n}, "${t}" is due on ${d} and you have not finished it yet.`,
+    resultSubject: (t) => `Your result is ready: ${t}`,
+    resultBody: (n, t) => `Hello ${n}, your result for "${t}" is ready. You can see it in Vantage using the secure link below; you will be asked to sign in.`,
+    resultNotice: "Your result is ready. Open it to see your competency results.",
+    resultButton: "See your result",
     button: "Open Vantage",
     footer: "Sent by Vantage, Azerconnect Group. If this is not for you, you can ignore it.",
   },
@@ -66,6 +75,10 @@ const COPY: Record<Lang, Copy> = {
     assignedBody: (n, t, d) => `Salam ${n}, sizdən "${t}" qiymətləndirməsini keçmək xahiş olunur.${d ? ` Zəhmət olmasa ${d} tarixinədək tamamlayın.` : ""} İstədiyiniz vaxt başlaya bilərsiniz.`,
     reminderSubject: (t) => `Xatırlatma: "${t}" üçün son tarix yaxınlaşır`,
     reminderBody: (n, t, d) => `Salam ${n}, "${t}" üçün son tarix ${d}-dir və siz hələ onu tamamlamamısınız.`,
+    resultSubject: (t) => `Nəticəniz hazırdır: ${t}`,
+    resultBody: (n, t) => `Salam ${n}, "${t}" üzrə nəticəniz hazırdır. Onu aşağıdakı təhlükəsiz keçidlə Vantage-də görə bilərsiniz; sizdən daxil olmaq istəniləcək.`,
+    resultNotice: "Nəticəniz hazırdır. Səriştələr üzrə nəticələrinizi görmək üçün açın.",
+    resultButton: "Nəticəyə baxın",
     button: "Vantage-i açın",
     footer: "Azerconnect Group-un Vantage platformasından göndərilib. Bu məktub sizə aid deyilsə, nəzərə almayın.",
   },
@@ -74,13 +87,17 @@ const COPY: Record<Lang, Copy> = {
     assignedBody: (n, t, d) => `Здравствуйте, ${n}! Вас просят пройти оценку «${t}».${d ? ` Пожалуйста, завершите её до ${d}.` : ""} Начать можно в любое удобное время.`,
     reminderSubject: (t) => `Напоминание: срок для «${t}» скоро истекает`,
     reminderBody: (n, t, d) => `Здравствуйте, ${n}! Срок для «${t}» — ${d}, а вы ещё не завершили оценку.`,
+    resultSubject: (t) => `Ваш результат готов: ${t}`,
+    resultBody: (n, t) => `Здравствуйте, ${n}! Ваш результат по оценке «${t}» готов. Его можно посмотреть в Vantage по защищённой ссылке ниже; потребуется войти в систему.`,
+    resultNotice: "Ваш результат готов. Откройте его, чтобы увидеть результаты по компетенциям.",
+    resultButton: "Посмотреть результат",
     button: "Открыть Vantage",
     footer: "Отправлено платформой Vantage, Azerconnect Group. Если письмо не для вас, просто проигнорируйте его.",
   },
 };
 
-function render(lang: Lang, subject: string, body: string, path: string) {
-  const c = COPY[lang];
+function render(lang: Lang, subject: string, body: string, path: string, button?: string) {
+  const c = { ...COPY[lang], button: button ?? COPY[lang].button };
   const url = `${siteUrl()}${path}`;
   const text = `${body}\n\n${c.button}: ${url}\n\n${c.footer}`;
   const html = `<div style="font-family:Inter,Arial,sans-serif;max-width:520px;margin:0 auto;padding:24px;color:${BRAND.ink}">
@@ -98,4 +115,22 @@ export function assignmentEmail(p: { lang: Lang; name: string; title: string; du
 export function reminderEmail(p: { lang: Lang; name: string; title: string; due: string }) {
   const c = COPY[p.lang];
   return render(p.lang, c.reminderSubject(p.title), c.reminderBody(p.name, p.title, p.due), "/candidate/assessments");
+}
+
+/** The candidate's result page, the one link the result email carries. */
+export function resultPath(candidateAssessmentId: string): string {
+  return `/candidate/results/${candidateAssessmentId}`;
+}
+
+// "Your result is ready" (Batch 33, UAT U6). No PDF attached and no decision
+// named: the link opens the result page, which asks the candidate to sign in.
+export function resultReadyEmail(p: { lang: Lang; name: string; title: string; id: string }) {
+  const c = COPY[p.lang];
+  return render(p.lang, c.resultSubject(p.title), c.resultBody(p.name, p.title), resultPath(p.id), c.resultButton);
+}
+
+/** The matching in-app notice, in the same language. */
+export function resultReadyNotice(p: { lang: Lang; title: string }) {
+  const c = COPY[p.lang];
+  return { title: c.resultSubject(p.title), body: c.resultNotice };
 }
