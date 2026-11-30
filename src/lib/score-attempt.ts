@@ -2,6 +2,7 @@ import "server-only";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { scoreTextResponse, type CompetencyContext, type ScoreResult, type ScoringEngine } from "@/lib/scoring";
 import { isLevelKey } from "@/lib/levels";
+import { mcqRationale } from "@/lib/score-change";
 
 /**
  * Scores one submitted attempt. It runs on the server with the service-role
@@ -121,10 +122,8 @@ export async function scoreAttempt(
       const selected = answer || null;
       const correct = (q.options || []).find((o) => o.correct === true)?.key ?? null;
       const score = selected !== null && selected === correct ? 100 : 0;
-      const rationale =
-        score === 100
-          ? `Selected option ${selected}, matching the validated correct answer.`
-          : `Selected option ${selected ?? "(none)"}; validated correct answer is ${correct ?? "unknown"}.`;
+      // Never names the key: candidates must not learn it from their rows.
+      const rationale = mcqRationale(selected, score === 100);
       const { error } = await db.from("candidate_responses").insert({
         candidate_assessment_id: caId,
         question_id: q.id,

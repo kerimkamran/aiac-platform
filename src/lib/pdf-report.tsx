@@ -113,7 +113,9 @@ export type ReportData = {
   // Camera turned off or covered during the session (live integrity events).
   cameraLostCount?: number;
   competencies: { name: string; category: string; score: number; level: string }[];
-  responses: { prompt: string; answer: string; score: number; rationale: string; needsReview?: boolean }[];
+  // changedFrom/reviewerNote: set when a reviewer changed the score; the
+  // report then prints the reviewer's reason, not the stale machine rationale.
+  responses: { prompt: string; answer: string; score: number; rationale: string; needsReview?: boolean; changedFrom?: number | null; reviewerNote?: string | null }[];
   // Candidates get their own copy without the AI rationale and review flags (plan v2, section 9).
   showAiRationale?: boolean;
   decisions: { decision: string; comment: string; reviewer: string; createdAt: string }[];
@@ -287,8 +289,9 @@ export function CandidateReportDocument({ data }: { data: ReportData }) {
             {showRationale && r.needsReview && <Text style={styles.needsReviewBadge}>{c.needsReview}</Text>}
             {showRationale && (
               <Text style={styles.rationale}>
-                {c.aiRationale(Math.round(r.score))}
-                {r.rationale}
+                {r.changedFrom !== null && r.changedFrom !== undefined
+                  ? c.reviewerScore(Math.round(r.score), Math.round(r.changedFrom)) + (r.reviewerNote || "")
+                  : c.aiRationale(Math.round(r.score)) + r.rationale}
               </Text>
             )}
           </View>

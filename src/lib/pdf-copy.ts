@@ -34,6 +34,8 @@ type PdfCopy = {
   noAnswer: string;
   needsReview: string;
   aiRationale: (score: number) => string;
+  // A reviewer changed the score: the machine rationale no longer applies.
+  reviewerScore: (score: number, from: number) => string;
   decisionLog: string;
   generated: (when: string) => string;
   page: (p: number, total: number) => string;
@@ -73,6 +75,7 @@ export const PDF_COPY: Record<PdfLang, PdfCopy> = {
     noAnswer: "(no answer provided)",
     needsReview: "NEEDS REVIEW -- low-confidence score, confirm before relying on it",
     aiRationale: (s) => `AI rationale (${s}/100): `,
+    reviewerScore: (s, f) => `Reviewer score ${s}/100 (changed from ${f}). Reason: `,
     decisionLog: "Decision Log",
     generated: (w) => `Generated ${w}`,
     page: (p, t) => `Page ${p} of ${t}`,
@@ -114,6 +117,7 @@ export const PDF_COPY: Record<PdfLang, PdfCopy> = {
     noAnswer: "(cavab verilməyib)",
     needsReview: "YOXLAMA TƏLƏB OLUNUR -- bal etibarlı deyil, istifadə etməzdən əvvəl təsdiqləyin",
     aiRationale: (s) => `Süni intellektin əsaslandırması (${s}/100): `,
+    reviewerScore: (s, f) => `Yoxlayıcının balı ${s}/100 (${f}-dən dəyişdirilib). Səbəb: `,
     decisionLog: "Qərarlar tarixçəsi",
     generated: (w) => `Yaradılıb: ${w}`,
     page: (p, t) => `Səhifə ${p} / ${t}`,
@@ -155,6 +159,7 @@ export const PDF_COPY: Record<PdfLang, PdfCopy> = {
     noAnswer: "(ответ не дан)",
     needsReview: "ТРЕБУЕТ ПРОВЕРКИ -- низкая уверенность в балле, подтвердите перед использованием",
     aiRationale: (s) => `Обоснование ИИ (${s}/100): `,
+    reviewerScore: (s, f) => `Балл проверяющего ${s}/100 (изменён с ${f}). Причина: `,
     decisionLog: "Журнал решений",
     generated: (w) => `Создано: ${w}`,
     page: (p, t) => `Страница ${p} из ${t}`,

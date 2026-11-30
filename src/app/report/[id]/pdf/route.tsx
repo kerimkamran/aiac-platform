@@ -75,10 +75,17 @@ export async function GET(_req: Request, { params }: { params: Promise<{ id: str
       .from("candidate_competency_scores")
       .select("score, level, competencies(name, category)")
       .eq("candidate_assessment_id", id),
-    supabase
-      .from("candidate_responses")
-      .select("response_text, selected_option, score, ai_rationale, needs_review, questions(prompt, question_type, options)")
-      .eq("candidate_assessment_id", id),
+    // A candidate reads only the answer and its final score, through
+    // my_result_responses() (0028): their rows carry the rationale, the AI
+    // score and the reviewer's note, which are staff-only.
+    isCandidate
+      ? supabase.rpc("my_result_responses", { p_candidate_assessment_id: id })
+      : supabase
+          .from("candidate_responses")
+          .select("response_text, selected_option, score, ai_rationale, ai_score, reviewer_note, needs_review, questions(prompt, question_type, options)")
+          .eq("candidate_assessment_id", id)
+          .order("created_at", { ascending: true })
+          .order("id", { ascending: true }),
     supabase
       .from("candidate_reviews")
       .select("decision, comment, created_at, reviewer:profiles!candidate_reviews_reviewer_id_fkey(full_name)")
@@ -136,19 +143,28 @@ export async function GET(_req: Request, { params }: { params: Promise<{ id: str
       response_text: string | null;
       selected_option: string | null;
       score: number;
-      ai_rationale: string;
-      needs_review: boolean | null;
-      questions: { prompt: string; question_type: string; options: QOpt[] | null } | null;
-    }[]).map((r) => ({
-      prompt: r.questions?.prompt || "",
-      answer:
-        r.questions?.question_type === "mcq"
-          ? r.questions?.options?.find((o) => o.key === r.selected_option)?.text || r.selected_option || ""
-          : r.response_text || "",
-      score: r.score,
-      rationale: readableRationale(r.ai_rationale),
-      needsReview: !!r.needs_review,
-    })),
+      ai_rationale?: string | null;
+      ai_score?: number | null;
+      reviewer_note?: string | null;
+      needs_review?: boolean | null;
+      questions?: { prompt: string; question_type: string; options: QOpt[] | null } | null;
+    }[]).map((r) => {
+      // A reviewer's change (0023) keeps the machine score in ai_score and
+      // the reason in reviewer_note; "agree" sets neither.
+      const changed = !isCandidate && r.reviewer_note && r.ai_score !== null && r.ai_score !== undefined;
+      return {
+        prompt: r.questions?.prompt || "",
+        answer:
+          r.questions?.question_type === "mcq"
+            ? r.questions?.options?.find((o) => o.key === r.selected_option)?.text || r.selected_option || ""
+            : r.response_text || r.selected_option || "",
+        score: Number(r.score),
+        rationale: isCandidate ? "" : readableRationale(r.ai_rationale),
+        needsReview: !!r.needs_review,
+        changedFrom: changed ? Number(r.ai_score) : null,
+        reviewerNote: changed ? r.reviewer_note! : null,
+      };
+    }),
     decisions: !reviewerView ? [] : ((reviews || []) as unknown as { decision: string; comment: string; created_at: string; reviewer: { full_name: string } | null }[]).map(
       (d) => ({ decision: d.decision, comment: d.comment, reviewer: d.reviewer?.full_name || "Reviewer", createdAt: d.created_at })
     ),

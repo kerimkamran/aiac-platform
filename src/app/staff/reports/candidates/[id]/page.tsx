@@ -7,6 +7,7 @@ import { ExtraTimeCard } from "@/components/ExtraTimeCard";
 import { Avatar, BenchmarkCard, Card, ExecutiveSummaryCard, Icon, ProgressBar, ScoreRing, ScoringDisclosure, StatusBadge, bandFor, categoryStyle } from "@/components/ui";
 import { checkNonsense } from "@/lib/nonsense";
 import { isUnreadByAi, readableRationale } from "@/lib/scoring";
+import { MIN_REASON_LENGTH, MAX_REASON_LENGTH, canChangeScore, isAutoScored, isScoreAdmin } from "@/lib/score-change";
 import { RadarChart } from "@/components/charts";
 import { PrintButton } from "@/components/print-button";
 import { buildExecutiveSummary, categoryRollups, computeBenchmark, potentialFromCompetencies, talentBoxFor } from "@/lib/reporting";
@@ -49,6 +50,10 @@ export default async function CandidateReviewPage({
     ? await supabase.from("profiles").select("role").eq("id", viewer.id).maybeSingle()
     : { data: null };
   const viewerIsAdmin = !!viewerProfile && ["hr_admin", "system_admin"].includes(viewerProfile.role);
+  // Batch 32: hr_admin, org_admin and system_admin may change a
+  // multiple-choice score and delete recordings; other staff may not.
+  const viewerRole = (viewerProfile?.role as string | undefined) ?? null;
+  const viewerIsScoreAdmin = isScoreAdmin(viewerRole);
 
   const { data: ca } = await supabase
     .from("candidate_assessments")
@@ -224,6 +229,28 @@ export default async function CandidateReviewPage({
   const reviewInfo = new Map(
     ((reviewRows || []) as unknown as { id: string; ai_score: number | null; reviewed_at: string | null; reviewer_note: string | null }[]).map((r) => [r.id, r])
   );
+  // Every score change, oldest first (migration 0028). Tolerant of the
+  // table not existing yet: a failed read shows no history.
+  const { data: changeRows } = await supabase
+    .from("response_score_changes")
+    .select("id, response_id, from_score, to_score, note, created_at, changer:profiles!response_score_changes_changed_by_fkey(full_name)")
+    .eq("candidate_assessment_id", id)
+    .order("created_at", { ascending: true });
+  type ChangeRow = {
+    id: string;
+    response_id: string;
+    from_score: number | null;
+    to_score: number;
+    note: string;
+    created_at: string;
+    changer: { full_name: string | null } | null;
+  };
+  const changesByResponse = new Map<string, ChangeRow[]>();
+  for (const c of (changeRows || []) as unknown as ChangeRow[]) {
+    const list = changesByResponse.get(c.response_id) ?? [];
+    list.push(c);
+    changesByResponse.set(c.response_id, list);
+  }
   // F5: answers are checked one by one, as steps.
   const checkedCount = responseRows.filter((r) => reviewInfo.get(r.id)?.reviewed_at).length;
   const nextToCheck = responseRows.find((r) => !reviewInfo.get(r.id)?.reviewed_at);
@@ -469,16 +496,37 @@ export default async function CandidateReviewPage({
                     <Icon name="wand" className="w-3.5 h-3.5 shrink-0 mt-0.5 text-accent-dark" />
                     {readableRationale(r.ai_rationale)}
                   </p>
+                  {(changesByResponse.get(r.id)?.length ?? 0) > 0 && (
+                    <div className="mt-3">
+                      <p className="text-xs font-semibold text-foreground mb-1">{t.changeHistory}</p>
+                      <ul className="space-y-1">
+                        {changesByResponse.get(r.id)!.map((c) => (
+                          <li key={c.id} className="text-xs text-muted leading-relaxed">
+                            {fillText(t.changeLine, {
+                              from: c.from_score ?? "—",
+                              to: c.to_score,
+                              name: c.changer?.full_name || t.reviewerFallback,
+                              date: new Date(c.created_at).toLocaleDateString(locale),
+                              note: c.note,
+                            })}
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
                   {(() => {
                     const info = reviewInfo.get(r.id);
+                    const autoScored = isAutoScored(r.questions?.question_type);
+                    const mayChange = canChangeScore(viewerRole, r.questions?.question_type);
                     return (
                       <div className="mt-4 pt-4 border-t border-line-soft no-print">
                         {info?.reviewed_at && (
                           <p className="text-sm text-muted mb-3">
                             <span className="font-semibold text-foreground">{t.confirmed}</span>{" "}
                             {fillText(t.confirmedOn, { date: new Date(info.reviewed_at).toLocaleDateString(locale) })}
-                            {info.ai_score !== null && info.ai_score !== undefined ? ` · ${fillText(t.changedFrom, { from: info.ai_score, to: r.score })}` : ""}
-                            {info.reviewer_note ? ` — “${info.reviewer_note}”` : ""}
+                            {/* Changes made before 0028 have no history rows; show the last one here. */}
+                            {!changesByResponse.has(r.id) && info.ai_score !== null && info.ai_score !== undefined ? ` · ${fillText(t.changedFrom, { from: info.ai_score, to: r.score })}` : ""}
+                            {!changesByResponse.has(r.id) && info.reviewer_note ? ` — “${info.reviewer_note}”` : ""}
                           </p>
                         )}
                         {canDecide && ["scored", "reviewed"].includes(ca.status) && (
@@ -489,8 +537,12 @@ export default async function CandidateReviewPage({
                                 {t.agree}
                               </SubmitButton>
                             </form>
+                            {!mayChange ? (
+                              autoScored ? <p className="text-sm text-muted min-h-11 inline-flex items-center">{t.mcqLocked}</p> : null
+                            ) : (
                             <details className="min-w-0">
                               <summary className="cursor-pointer min-h-11 inline-flex items-center text-sm font-semibold text-accent">{t.changeScore}</summary>
+                              {autoScored && <p className="mt-2 text-xs text-muted">{t.mcqAdminNote}</p>}
                               <form action={reviewAnswer.bind(null, id, r.id)} className="mt-2 flex flex-wrap items-end gap-3">
                                 <input type="hidden" name="mode" value="change" />
                                 <label className="text-sm font-semibold text-foreground">
@@ -506,12 +558,12 @@ export default async function CandidateReviewPage({
                                   />
                                 </label>
                                 <label className="text-sm font-semibold text-foreground flex-1 min-w-[12rem]">
-                                  {t.why}
+                                  {fillText(t.reasonLabel, { n: MIN_REASON_LENGTH })}
                                   <input
                                     name="note"
                                     required
-                                    minLength={5}
-                                    maxLength={300}
+                                    minLength={MIN_REASON_LENGTH}
+                                    maxLength={MAX_REASON_LENGTH}
                                     className="mt-1 block w-full min-h-12 rounded-md border border-line-control bg-surface px-3 text-base font-normal"
                                   />
                                 </label>
@@ -520,6 +572,7 @@ export default async function CandidateReviewPage({
                                 </SubmitButton>
                               </form>
                             </details>
+                            )}
                           </div>
                         )}
                       </div>
@@ -599,12 +652,14 @@ export default async function CandidateReviewPage({
                       </a>
                     </>
                   )}
-                  <form action={deleteProctoringRecording.bind(null, id, r.id, r.storage_path)}>
-                    <button className="inline-flex items-center gap-1.5 text-xs font-semibold text-critical hover:underline">
-                      <Icon name="trash" className="w-3.5 h-3.5" />
-                      {t.delete}
-                    </button>
-                  </form>
+                  {viewerIsScoreAdmin && (
+                    <form action={deleteProctoringRecording.bind(null, id, r.id)}>
+                      <button className="inline-flex items-center gap-1.5 text-xs font-semibold text-critical hover:underline">
+                        <Icon name="trash" className="w-3.5 h-3.5" />
+                        {t.delete}
+                      </button>
+                    </form>
+                  )}
                 </div>
               </div>
             ))}
