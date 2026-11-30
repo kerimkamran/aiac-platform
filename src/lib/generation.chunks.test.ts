@@ -1,12 +1,17 @@
 import { describe, expect, it, vi } from "vitest";
+import { ENGINE_TIMEOUT_MS } from "./ai-engine";
 import {
   CHUNK_SIZE,
   chunkCompetencies,
   generateChunk,
   mapWithConcurrency,
   mergeGenerated,
+  MIN_RETRY_TIMEOUT_MS,
+  PAGE_MAX_DURATION_MS,
   questionTotalFor,
   questionsPerCompetencyFor,
+  RETRY_MARGIN_MS,
+  retryTimeoutMs,
   runChunkedGeneration,
   shapeGenerated,
   timeLimitFor,
@@ -195,9 +200,47 @@ describe("chunking and merge", () => {
     expect(out.report.shortCompetencies).toEqual([]);
   });
 
-  it("does not retry after the retry window", async () => {
+  it("does not retry when no retry fits in the page limit", async () => {
     const call = vi.fn(async (chunk: CompetencyForPrompt[]) => ({ text: modelJson(chunk.map((c) => c.code), 2), usage }));
-    await generateChunk(call, [comp("A")], () => false);
+    await generateChunk(call, [comp("A")], () => null);
+    expect(call).toHaveBeenCalledTimes(1);
+  });
+
+  it("gives a retry only the time left before the page limit", () => {
+    expect(retryTimeoutMs(0)).toBe(ENGINE_TIMEOUT_MS);
+    // After a first call that timed out at 240 s: 45 s minus the margin is left.
+    const late = retryTimeoutMs(200_000);
+    expect(late).not.toBeNull();
+    expect(200_000 + late! + RETRY_MARGIN_MS).toBeLessThan(PAGE_MAX_DURATION_MS);
+    expect(retryTimeoutMs(PAGE_MAX_DURATION_MS - RETRY_MARGIN_MS - MIN_RETRY_TIMEOUT_MS + 1)).toBeNull();
+    expect(retryTimeoutMs(ENGINE_TIMEOUT_MS)).toBeNull();
+    for (let elapsed = 0; elapsed <= PAGE_MAX_DURATION_MS; elapsed += 5_000) {
+      const t = retryTimeoutMs(elapsed);
+      if (t !== null) expect(elapsed + t + RETRY_MARGIN_MS).toBeLessThan(PAGE_MAX_DURATION_MS);
+    }
+  });
+
+  it("passes the reduced timeout to the retry call", async () => {
+    let clock = 0;
+    const call = vi.fn(async (chunk: CompetencyForPrompt[], opts?: { timeoutMs?: number }) => {
+      void opts;
+      clock += 100_000;
+      return { text: modelJson(chunk.map((c) => c.code), 2), usage };
+    });
+    await runChunkedGeneration(call, [comp("A")], 3, () => clock);
+    expect(call).toHaveBeenCalledTimes(2);
+    expect(call.mock.calls[0][1]).toBeUndefined();
+    expect(call.mock.calls[1][1]).toEqual({ timeoutMs: retryTimeoutMs(100_000) });
+    expect(100_000 + call.mock.calls[1][1]!.timeoutMs! + RETRY_MARGIN_MS).toBeLessThan(PAGE_MAX_DURATION_MS);
+  });
+
+  it("skips the retry when the first call used up the time", async () => {
+    let clock = 0;
+    const call = vi.fn(async (chunk: CompetencyForPrompt[]) => {
+      clock += ENGINE_TIMEOUT_MS;
+      return { text: modelJson(chunk.map((c) => c.code), 2), usage };
+    });
+    await runChunkedGeneration(call, [comp("A")], 3, () => clock);
     expect(call).toHaveBeenCalledTimes(1);
   });
 

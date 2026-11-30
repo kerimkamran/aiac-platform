@@ -1,4 +1,4 @@
-import { callEngine, extractJson, type EngineConfig, type EngineUsage } from "@/lib/ai-engine";
+import { callEngine, ENGINE_TIMEOUT_MS, extractJson, type EngineConfig, type EngineUsage } from "@/lib/ai-engine";
 import { CASE_DESIGN_PLAYBOOK } from "@/lib/case-playbook";
 import type { ContextItem } from "@/lib/ai-context";
 import { LEVELS, type LevelKey } from "@/lib/levels";
@@ -97,10 +97,20 @@ export function timeLimitFor(questions: { type: string }[]): number {
 // competencies make 4 chunks, so they all run in one wave).
 export const CHUNK_SIZE = 3;
 export const CHUNK_CONCURRENCY = 4;
-// A failed or short chunk is retried only if the retry can still start this
-// soon after generation began, so a retry does not push the request past the
-// page's 300 s limit (engine calls time out at 240 s).
-export const RETRY_WINDOW_MS = 150_000;
+// A failed or short chunk gets one retry only if that retry, with its own
+// timeout, still ends inside the page's 300 s limit with a 15 s margin:
+// elapsed + retry timeout + margin < 300 s. The retry's timeout is cut down
+// to the time left (never more than the normal 240 s), and a retry with less
+// than MIN_RETRY_TIMEOUT_MS left is not worth starting.
+export const PAGE_MAX_DURATION_MS = 300_000;
+export const RETRY_MARGIN_MS = 15_000;
+export const MIN_RETRY_TIMEOUT_MS = 60_000;
+
+/** The timeout for a retry started `elapsedMs` after generation began, or null when no retry fits. */
+export function retryTimeoutMs(elapsedMs: number): number | null {
+  const timeout = Math.min(ENGINE_TIMEOUT_MS, PAGE_MAX_DURATION_MS - RETRY_MARGIN_MS - elapsedMs - 1);
+  return timeout >= MIN_RETRY_TIMEOUT_MS ? timeout : null;
+}
 
 export function chunkCompetencies<T>(items: T[], size = CHUNK_SIZE): T[][] {
   const out: T[][] = [];
@@ -549,18 +559,22 @@ function chunkScore(r: { assessment: GeneratedAssessment; report: GenerationRepo
   return usable * 10 - (r.report.shortCompetencies?.length ?? 0) - (r.report.noMcqCompetencies?.length ?? 0);
 }
 
-export type ChunkCall = (competencies: CompetencyForPrompt[]) => Promise<{ text: string; usage: EngineUsage }>;
+export type ChunkCall = (
+  competencies: CompetencyForPrompt[],
+  options?: { timeoutMs?: number }
+) => Promise<{ text: string; usage: EngineUsage }>;
 
 // Generates one chunk of competencies with one retry when the call fails or
-// comes back short. The better of the two answers is kept.
+// comes back short. The better of the two answers is kept. retryTimeout gives
+// the retry's timeout, or null when there is no time left for one.
 export async function generateChunk(
   call: ChunkCall,
   competencies: CompetencyForPrompt[],
-  canRetry: () => boolean = () => true
+  retryTimeout: () => number | null = () => ENGINE_TIMEOUT_MS
 ): Promise<ChunkOutcome> {
   const codes = competencies.map((c) => c.code);
-  const attempt = async () => {
-    const { text, usage } = await call(competencies);
+  const attempt = async (timeoutMs?: number) => {
+    const { text, usage } = await (timeoutMs === undefined ? call(competencies) : call(competencies, { timeoutMs }));
     const validated = validateGenerated(extractJson(text));
     const shaped = shapeGenerated(validated.assessment, validated.report, codes, Number.POSITIVE_INFINITY);
     return { ...shaped, usage };
@@ -575,13 +589,14 @@ export async function generateChunk(
     firstError = e;
   }
 
-  if (!canRetry()) {
+  const timeoutMs = retryTimeout();
+  if (timeoutMs === null) {
     if (first) return { assessment: first.assessment, report: first.report, usages: [first.usage], calls: 1 };
     throw firstError;
   }
 
   try {
-    const second = await attempt();
+    const second = await attempt(timeoutMs);
     const usages = first ? [first.usage, second.usage] : [second.usage];
     const best = first && chunkScore(first) > chunkScore(second) ? first : second;
     return { assessment: best.assessment, report: best.report, usages, calls: 2 };
@@ -603,7 +618,8 @@ export async function generateAssessmentContent(
   // One extra per competency so rejected questions still leave enough.
   const requestPerCompetency = perCompetency + 1;
   const system = systemInstructions(requestPerCompetency, options);
-  const call: ChunkCall = (chunk) => callEngine(engine, apiKey, system, buildUserPrompt(chunk, options));
+  const call: ChunkCall = (chunk, callOptions) =>
+    callEngine(engine, apiKey, system, buildUserPrompt(chunk, options), { timeoutMs: callOptions?.timeoutMs });
 
   return runChunkedGeneration(call, competencies, options.questionTotal);
 }
@@ -617,9 +633,9 @@ export async function runChunkedGeneration(
   now: () => number = Date.now
 ): Promise<GenerationResult> {
   const startedAt = now();
-  const canRetry = () => now() - startedAt < RETRY_WINDOW_MS;
+  const retryTimeout = () => retryTimeoutMs(now() - startedAt);
   const chunks = chunkCompetencies(competencies);
-  const settled = await mapWithConcurrency(chunks, CHUNK_CONCURRENCY, (chunk) => generateChunk(call, chunk, canRetry));
+  const settled = await mapWithConcurrency(chunks, CHUNK_CONCURRENCY, (chunk) => generateChunk(call, chunk, retryTimeout));
 
   const ok = settled.flatMap((r) => (r.status === "fulfilled" ? [r.value] : []));
   if (ok.length === 0) {

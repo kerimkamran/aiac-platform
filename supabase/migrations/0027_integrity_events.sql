@@ -53,7 +53,8 @@ grant select on public.integrity_event_counts to authenticated;
 --
 --   p_details->>'phase' = 'end' closes the latest open event of the same kind
 --   (screen_left / window_blur: the candidate came back) by filling in its
---   duration instead of adding a second row, so one leave counts once.
+--   duration instead of adding a second row, so one leave counts once. An
+--   'end' with no open event does nothing.
 --
 -- Returns {"inserted": bool, "notify": bool}. notify is true only for the
 -- first camera problem (camera_lost or camera_covered) or the first
@@ -89,6 +90,9 @@ begin
   if not found or v_row.candidate_id <> auth.uid() then
     raise exception 'not authorized';
   end if;
+  if not exists (select 1 from public.profiles where id = auth.uid() and status::text = 'active') then
+    raise exception 'account is not active';
+  end if;
   if v_row.status <> 'in_progress' then
     return jsonb_build_object('inserted', false, 'notify', false);
   end if;
@@ -105,15 +109,19 @@ begin
   end if;
 
   -- "Came back": fill in the duration of the open leave, if there is one.
-  if p_kind in ('screen_left', 'window_blur') and v_details->>'phase' = 'end' then
-    select id into v_open from public.integrity_events
-    where candidate_assessment_id = v_row.id and kind = p_kind and duration_ms is null
-    order by occurred_at desc
-    limit 1;
-    if v_open is not null then
-      update public.integrity_events set duration_ms = v_duration where id = v_open;
-      return jsonb_build_object('inserted', false, 'notify', false);
+  -- An 'end' never adds a row, bumps a count or notifies, even when no open
+  -- leave is found (a replayed or forged 'end' must not create a flag).
+  if v_details->>'phase' = 'end' then
+    if p_kind in ('screen_left', 'window_blur') then
+      select id into v_open from public.integrity_events
+      where candidate_assessment_id = v_row.id and kind = p_kind and duration_ms is null
+      order by occurred_at desc
+      limit 1;
+      if v_open is not null then
+        update public.integrity_events set duration_ms = v_duration where id = v_open;
+      end if;
     end if;
+    return jsonb_build_object('inserted', false, 'notify', false);
   end if;
 
   -- Rate limit: a broken or hostile client cannot flood the table.

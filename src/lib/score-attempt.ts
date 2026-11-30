@@ -7,6 +7,7 @@ import { pickScoringEngine } from "@/lib/engine-config";
 import { scoredWithLabel } from "@/lib/engine-rules";
 import { gradeMcq } from "@/lib/answer-key";
 import { isUnreadByAi } from "@/lib/scoring";
+import { insertScoredResponse } from "@/lib/response-insert";
 
 /**
  * Scores one submitted attempt. It runs on the server with the service-role
@@ -128,7 +129,8 @@ export async function scoreAttempt(
       const score = gradeMcq(q.options, selected);
       // Never names the key or another option's score.
       const rationale = mcqRationale(selected, score);
-      const { error } = await db.from("candidate_responses").insert({
+      // Retries without scored_with if migration 0031 is not applied yet.
+      const { error } = await insertScoredResponse(db, {
         candidate_assessment_id: caId,
         question_id: q.id,
         selected_option: selected,
@@ -165,7 +167,7 @@ export async function scoreAttempt(
           first === "timeout" || isUnreadByAi(scored.rationale),
           meta?.engine ?? null
         );
-    const { error } = await db.from("candidate_responses").insert({
+    const { error } = await insertScoredResponse(db, {
       candidate_assessment_id: caId,
       question_id: q.id,
       response_text: answer,

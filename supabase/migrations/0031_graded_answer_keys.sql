@@ -10,13 +10,13 @@
 --    score (where present) a whole number 0-100, exactly one option marked
 --    correct, exactly one option worth 100, and they are the same option.
 --    Everything else in the function is unchanged from 0013.
---  * get_runner_questions() is restated unchanged from 0013: it rebuilds each
---    option as {key, text} only, so correct, score, failure_type and
---    rationale never reach a candidate.
+--  * get_runner_questions() is restated from 0013: it rebuilds each option as
+--    {key, text} only, so correct, score, failure_type and rationale never
+--    reach a candidate, and a candidate (not staff) gets questions only while
+--    the attempt is invited or in progress.
 --  * candidate_responses.scored_with records what scored each answer
 --    ("answer_key", an engine name, "heuristic"). Staff only: candidates have
---    no direct read of candidate_responses (0028) and my_result_responses()
---    returns answer and final score only.
+--    no read of candidate_responses at all (0028).
 --  * submit_mcq_answer() (0012/0019) stays revoked from every client role
 --    (0021); grading happens in src/lib/score-attempt.ts.
 
@@ -39,6 +39,18 @@ as $$
   end;
 $$;
 
+-- True when the option is marked as the best (correct) answer. The builder
+-- writes a real boolean; legacy rows may hold the string "true", accepted too
+-- (mirrored by isCorrectFlag in src/lib/answer-key.ts).
+create or replace function public.option_is_correct(o jsonb)
+returns boolean
+language sql
+immutable
+set search_path = public
+as $$
+  select coalesce(o ->> 'correct', '') = 'true';
+$$;
+
 -- The points an option earns: its score, or 100/0 from the legacy flag.
 create or replace function public.option_effective_score(o jsonb)
 returns numeric
@@ -48,19 +60,9 @@ set search_path = public
 as $$
   select case
     when jsonb_typeof(o -> 'score') = 'number' then (o ->> 'score')::numeric
-    when jsonb_typeof(o -> 'correct') = 'boolean' and (o -> 'correct') = 'true'::jsonb then 100
+    when public.option_is_correct(o) then 100
     else 0
   end;
-$$;
-
--- True when the option is marked as the best (correct) answer.
-create or replace function public.option_is_correct(o jsonb)
-returns boolean
-language sql
-immutable
-set search_path = public
-as $$
-  select jsonb_typeof(o -> 'correct') = 'boolean' and (o -> 'correct') = 'true'::jsonb;
 $$;
 
 -- ---------------------------------------------------------------------------
@@ -152,7 +154,7 @@ revoke all on function public.publish_assessment(uuid, boolean) from public, ano
 grant execute on function public.publish_assessment(uuid, boolean) to authenticated;
 
 -- ---------------------------------------------------------------------------
--- 3. Runner questions: options rebuilt as {key, text} only (unchanged)
+-- 3. Runner questions: options rebuilt as {key, text} only; open attempts only
 -- ---------------------------------------------------------------------------
 
 create or replace function public.get_runner_questions(p_candidate_assessment_id uuid)
@@ -180,7 +182,11 @@ begin
   from public.candidate_assessments ca
   join public.assessments a on a.id = ca.assessment_id
   where ca.id = p_candidate_assessment_id
-    and (ca.candidate_id = auth.uid() or public.is_staff())
+    and (
+      public.is_staff()
+      -- A candidate sees the questions only while the attempt is open.
+      or (ca.candidate_id = auth.uid() and ca.status::text in ('invited', 'in_progress'))
+    )
     and a.status <> 'draft';
 
   if v_assessment_id is null then

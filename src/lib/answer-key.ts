@@ -56,22 +56,31 @@ export function isValidOptionScore(v: unknown): v is number {
   return typeof v === "number" && Number.isInteger(v) && v >= 0 && v <= 100;
 }
 
+/**
+ * True when an option is flagged as the best answer. The builder always
+ * writes a real boolean; some legacy rows hold the string "true", which the
+ * database (option_is_correct in 0031) accepts too.
+ */
+export function isCorrectFlag(v: unknown): boolean {
+  return v === true || v === "true";
+}
+
 /** The points an option earns. Legacy rows: correct = 100, anything else 0. */
-export function optionScore(o: { correct?: boolean; score?: unknown } | null | undefined): number {
+export function optionScore(o: { correct?: unknown; score?: unknown } | null | undefined): number {
   if (!o) return 0;
   if (isValidOptionScore(o.score)) return o.score;
-  return o.correct === true ? FULL_CREDIT : 0;
+  return isCorrectFlag(o.correct) ? FULL_CREDIT : 0;
 }
 
 /** The best (keyed) option: the one worth 100, else the legacy correct flag. */
-export function bestOption<T extends { correct?: boolean; score?: unknown }>(options: T[] | null | undefined): T | null {
+export function bestOption<T extends { correct?: unknown; score?: unknown }>(options: T[] | null | undefined): T | null {
   const list = options || [];
-  return list.find((o) => optionScore(o) === FULL_CREDIT) ?? list.find((o) => o.correct === true) ?? null;
+  return list.find((o) => optionScore(o) === FULL_CREDIT) ?? list.find((o) => isCorrectFlag(o.correct)) ?? null;
 }
 
 /** Grades one multiple-choice answer from the stored options. */
 export function gradeMcq(
-  options: { key: string; correct?: boolean; score?: unknown }[] | null | undefined,
+  options: { key: string; correct?: unknown; score?: unknown }[] | null | undefined,
   selected: string | null | undefined
 ): number {
   if (!selected) return 0;
@@ -91,15 +100,15 @@ export function creditKind(score: number): CreditKind {
  * 0-100 where given, exactly one option marked correct, exactly one option
  * worth 100, and they are the same option. Null when the key is sound.
  */
-export function answerKeyProblem(options: { text?: string | null; correct?: boolean; score?: unknown }[] | null | undefined): string | null {
+export function answerKeyProblem(options: { text?: string | null; correct?: unknown; score?: unknown }[] | null | undefined): string | null {
   const opts = (options || []).filter((o) => typeof o.text === "string" && o.text.trim());
   if (opts.length < 2) return "needs at least two options";
   if (opts.some((o) => o.score !== undefined && o.score !== null && !isValidOptionScore(o.score))) {
     return "every option score must be a whole number from 0 to 100";
   }
-  if (opts.filter((o) => o.correct === true).length !== 1) return "needs exactly one best answer";
+  if (opts.filter((o) => isCorrectFlag(o.correct)).length !== 1) return "needs exactly one best answer";
   if (opts.filter((o) => optionScore(o) === FULL_CREDIT).length !== 1) return "needs exactly one option worth 100";
-  const keyed = opts.find((o) => o.correct === true)!;
+  const keyed = opts.find((o) => isCorrectFlag(o.correct))!;
   if (optionScore(keyed) !== FULL_CREDIT) return "the best answer must be worth 100";
   return null;
 }
@@ -179,7 +188,7 @@ export function parseOptionForm(input: OptionFormInput): { ok: true; options: Ke
 
 /** Staff wording for the option a candidate chose, e.g. "B (partial credit 60/100)". */
 export function describeChoice(
-  options: { key: string; correct?: boolean; score?: unknown }[] | null | undefined,
+  options: { key: string; correct?: unknown; score?: unknown }[] | null | undefined,
   selected: string | null | undefined
 ): { key: string; score: number; kind: CreditKind } | null {
   if (!selected) return null;

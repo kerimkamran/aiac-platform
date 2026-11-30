@@ -17,7 +17,7 @@
 --     only when every earlier attempt is finished, written to the audit log).
 --
 -- Everything else (start_attempt, begin_submit, save_attempt_draft,
--- log_integrity_event, my_result_responses, get_runner_questions,
+-- log_integrity_event, get_runner_questions,
 -- submit_mcq_answer, the RLS policies on responses / scores / recordings /
 -- integrity events, the reminder and close-expired crons, the result gate)
 -- already works on a single attempt id (candidate_assessments.id) and never
@@ -116,8 +116,9 @@ create trigger ca_guard_attempt_no
 -- ---------------------------------------------------------------------------
 -- 4. Opening a new attempt
 -- ---------------------------------------------------------------------------
--- Staff only. Refused while any attempt for the pair is still open, or when
--- there is no earlier attempt (the first one is an ordinary assignment).
+-- Staff only, and never for the caller's own attempts. Refused while any
+-- attempt for the pair is still open, or when there is no earlier attempt
+-- (the first one is an ordinary assignment).
 -- Writes the audit log in the same transaction: no record, no attempt.
 create or replace function public.start_new_attempt(
   p_assessment_id uuid,
@@ -136,6 +137,10 @@ declare
 begin
   if not public.is_staff() then
     raise exception 'not authorized' using errcode = '42501';
+  end if;
+  -- Staff cannot open a new attempt at a test for themselves.
+  if p_candidate_id = auth.uid() then
+    raise exception 'You cannot open a new attempt for yourself.' using errcode = '42501';
   end if;
   if p_due_at is not null and p_due_at < now() then
     raise exception 'The deadline must be in the future.';

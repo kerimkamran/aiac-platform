@@ -32,6 +32,8 @@ export async function startNewAttempt(previousAttemptId: string, dueDate?: strin
     .eq("id", previousAttemptId)
     .maybeSingle();
   if (!prev) return { ok: false, error: "That attempt was not found." };
+  // Staff cannot retake their own test (start_new_attempt refuses it too).
+  if (prev.candidate_id === me.id) return { ok: false, error: "You cannot open a new attempt for yourself." };
   if (!isFinishedStatus(prev.status as string)) {
     return { ok: false, error: "This attempt is not finished yet. Send it again instead of opening a new one." };
   }

@@ -204,3 +204,20 @@ export function describeAssignResult(
     canStartNewAttempt: false,
   };
 }
+
+/**
+ * How one person counts in a bulk assign. Only a real failure (the test was
+ * not added) is "failed". When the test was added but an email or the in-app
+ * notice did not go out, it is "delivery_problem": the assignment stands, so
+ * it is reported apart from failures.
+ */
+export type BulkAssignKind = "failed" | "finished" | "delivery_problem" | "in_app_only" | "resent" | "sent";
+
+export function classifyBulkAssign(r: AssignResult, who: string): { kind: BulkAssignKind; message: string } {
+  const said = describeAssignResult(r, who);
+  if (r.outcome === "failed") return { kind: "failed", message: said.message };
+  if (r.outcome === "already_finished") return { kind: "finished", message: said.message };
+  if (said.tone === "critical") return { kind: "delivery_problem", message: said.message };
+  if (said.tone === "warning") return { kind: "in_app_only", message: said.message };
+  return { kind: r.outcome === "resent" ? "resent" : "sent", message: said.message };
+}

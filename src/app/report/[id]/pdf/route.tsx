@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 import { renderToBuffer } from "@react-pdf/renderer";
 import { createClient } from "@/lib/supabase/server";
 import { CandidateReportDocument, type ReportData } from "@/lib/pdf-report";
-import { buildExecutiveSummary, computeBenchmark, potentialFromCompetencies, talentBoxFor } from "@/lib/reporting";
+import { benchmarkPeerScores, buildExecutiveSummary, computeBenchmark, potentialFromCompetencies, talentBoxFor } from "@/lib/reporting";
 import { normalizePurpose } from "@/lib/purpose";
 import { readableRationale } from "@/lib/scoring";
 import { getT } from "@/i18n/server";
@@ -76,12 +76,17 @@ export async function GET(req: Request, { params }: { params: Promise<{ id: stri
         .in("kind", ["camera_lost", "camera_covered"]);
   const cameraLostCount = ((cameraRows || []) as { n: number }[]).reduce((s, r) => s + (Number(r.n) || 0), 0);
 
+  // Other candidates only: the same person's other attempts are not peers.
   const { data: peerScoresRaw } = await supabase
     .from("candidate_assessments")
     .select("overall_score")
     .eq("assessment_id", ca.assessment_id)
+    .neq("candidate_id", ca.candidate_id)
     .not("overall_score", "is", null);
-  const peerScores = ((peerScoresRaw || []) as { overall_score: number }[]).map((p) => p.overall_score);
+  const peerScores = benchmarkPeerScores(
+    ca.overall_score,
+    ((peerScoresRaw || []) as { overall_score: number }[]).map((p) => p.overall_score)
+  );
   const benchmark = computeBenchmark(ca.overall_score, peerScores);
   const percentile = benchmark.percentile;
   const peerCount = benchmark.peerCount;

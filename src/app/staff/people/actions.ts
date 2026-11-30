@@ -4,7 +4,7 @@ import { createClient } from "@/lib/supabase/server";
 import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
 import { assignAssessment, provisionAccount, sendInvite } from "@/lib/invite";
-import { describeAssignResult, type AssignTone } from "@/lib/attempts";
+import { classifyBulkAssign, describeAssignResult, type AssignTone } from "@/lib/attempts";
 import { STAFF_ROLES as ALL_STAFF_ROLES } from "@/lib/authz";
 import { decodeCsvBytes, parseCsv } from "@/lib/csv";
 import { deadlineFromDate } from "@/lib/deadline";
@@ -346,7 +346,8 @@ export async function bulkPeopleAction(formData: FormData) {
   let succeeded = 0;
   const failures: string[] = [];
   // Bulk assign (Batch 34, U7): what really happened to each person.
-  const assignTally = { sent: 0, resent: 0, inAppOnly: 0, finished: 0 };
+  const assignTally = { sent: 0, resent: 0, inAppOnly: 0, finished: 0, deliveryProblems: 0 };
+  const deliveryNotes: string[] = [];
   const finishedIds: string[] = [];
   const { data: whoRows } = await supabase.from("profiles").select("id, full_name, email").in("id", userIds);
   const whoById = new Map((whoRows || []).map((r) => [r.id as string, (r.full_name as string) || "someone"]));
@@ -378,15 +379,20 @@ export async function bulkPeopleAction(formData: FormData) {
           title: assessmentTitle,
           setPasswordIfNeverSignedIn: true,
         });
-        const said = describeAssignResult(r, whoById.get(id) ?? "Someone");
-        if (said.tone === "critical") throw new Error(said.message);
-        if (r.outcome === "already_finished") {
+        // Only a test that was not added counts as failed; an email or
+        // notice that did not go out is tallied on its own.
+        const c = classifyBulkAssign(r, whoById.get(id) ?? "Someone");
+        if (c.kind === "failed") throw new Error(c.message);
+        if (c.kind === "finished") {
           assignTally.finished++;
           if (r.attemptId) finishedIds.push(r.attemptId);
           continue;
         }
-        if (said.tone === "warning") assignTally.inAppOnly++;
-        else if (r.outcome === "resent") assignTally.resent++;
+        if (c.kind === "delivery_problem") {
+          assignTally.deliveryProblems++;
+          deliveryNotes.push(c.message);
+        } else if (c.kind === "in_app_only") assignTally.inAppOnly++;
+        else if (c.kind === "resent") assignTally.resent++;
         else assignTally.sent++;
       }
       succeeded++;
@@ -419,9 +425,16 @@ export async function bulkPeopleAction(formData: FormData) {
       assignTally.resent ? `${assignTally.resent} still open, sent again` : "",
       assignTally.inAppOnly ? `${assignTally.inAppOnly} in-app notice only (email is not set up or no email went out)` : "",
       assignTally.finished ? `${assignTally.finished} already finished, nothing sent` : "",
+      assignTally.deliveryProblems
+        ? `${assignTally.deliveryProblems} assigned but an email or notice did not go out: ${deliveryNotes.slice(0, 3).join("; ")}${deliveryNotes.length > 3 ? "…" : ""}`
+        : "",
       failed ? `${failed} failed: ${failures.slice(0, 5).join("; ")}${failures.length > 5 ? "…" : ""}` : "",
     ].filter(Boolean);
-    const kind = failed ? "error" : assignTally.finished || assignTally.inAppOnly ? "warning" : "added";
+    const kind = failed
+      ? "error"
+      : assignTally.finished || assignTally.inAppOnly || assignTally.deliveryProblems
+        ? "warning"
+        : "added";
     const finished = finishedIds.length ? `&finished=${encodeURIComponent(finishedIds.slice(0, 20).join(","))}` : "";
     redirect(`/staff/people?${kind}=` + encodeURIComponent(`"${assessmentTitle}": ${parts.join(", ")}.`) + finished);
   }

@@ -30,8 +30,11 @@ export function useIntegrityLog(action?: LogIntegrityAction): LogIntegrity {
         clearTimeout(retryTimerRef.current);
         retryTimerRef.current = null;
       }
-      void queue.flush().then((empty) => {
-        if (empty) {
+      void queue.flush().then((result) => {
+        // "busy": the flush already running sends this event too and
+        // handles its own success or back-off, so this is not a failure.
+        if (result === "busy") return;
+        if (result === "empty") {
           failuresRef.current = 0;
           return;
         }

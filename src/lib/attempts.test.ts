@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   attemptNumber,
   describeAssignResult,
+  classifyBulkAssign,
   emptyAssignResult,
   isFinishedStatus,
   isOpenStatus,
@@ -137,5 +138,25 @@ describe("describeAssignResult", () => {
   it("redacts addresses", () => {
     expect(redactEmails("to a.b@c.az failed")).toBe("to [address] failed");
     expect(redactEmails(null)).toBe("");
+  });
+});
+
+describe("classifyBulkAssign", () => {
+  it("counts only a test that was not added as failed", () => {
+    expect(classifyBulkAssign(emptyAssignResult("failed", { error: "boom" }), "A").kind).toBe("failed");
+  });
+
+  it("tallies an email or notice problem apart from failures", () => {
+    const emailFailed = emptyAssignResult("assigned", { attemptId: "a", notice: "sent", email: "failed", emailError: "smtp down" });
+    expect(classifyBulkAssign(emailFailed, "A").kind).toBe("delivery_problem");
+    const noticeFailed = emptyAssignResult("assigned", { attemptId: "a", notice: "failed", email: "sent" });
+    expect(classifyBulkAssign(noticeFailed, "A").kind).toBe("delivery_problem");
+  });
+
+  it("keeps finished, in-app only, resent and sent apart", () => {
+    expect(classifyBulkAssign(emptyAssignResult("already_finished", { status: "scored" }), "A").kind).toBe("finished");
+    expect(classifyBulkAssign(emptyAssignResult("assigned", { notice: "sent", email: "not_configured" }), "A").kind).toBe("in_app_only");
+    expect(classifyBulkAssign(emptyAssignResult("resent", { notice: "sent", email: "sent" }), "A").kind).toBe("resent");
+    expect(classifyBulkAssign(emptyAssignResult("assigned", { notice: "sent", email: "sent" }), "A").kind).toBe("sent");
   });
 });

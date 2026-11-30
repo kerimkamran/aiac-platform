@@ -188,7 +188,13 @@ export const QUEUE_LIMIT = 300;
  * Holds events until the server has them. Sends one at a time, in order, so
  * an "end" never overtakes its "start". A send that fails (offline, server
  * down) stops the flush and keeps the event for the next try. Never throws.
+ *
+ * flush() resolves "empty" (everything sent), "failed" (a send failed; retry
+ * later) or "busy" (another flush is already running and will also send any
+ * event pushed meanwhile, so this call is neither a success nor a failure).
  */
+export type FlushResult = "empty" | "failed" | "busy";
+
 export class IntegrityQueue {
   private items: IntegrityEvent[] = [];
   private flushing = false;
@@ -204,9 +210,9 @@ export class IntegrityQueue {
     return this.items.length;
   }
 
-  /** Sends what is queued. Resolves true when the queue is empty afterwards. */
-  async flush(): Promise<boolean> {
-    if (this.flushing) return this.items.length === 0;
+  /** Sends what is queued. */
+  async flush(): Promise<FlushResult> {
+    if (this.flushing) return "busy";
     this.flushing = true;
     try {
       while (this.items.length > 0) {
@@ -216,10 +222,10 @@ export class IntegrityQueue {
         } catch {
           ok = false;
         }
-        if (!ok) return false;
+        if (!ok) return "failed";
         this.items.shift();
       }
-      return true;
+      return "empty";
     } finally {
       this.flushing = false;
     }

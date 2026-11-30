@@ -125,7 +125,7 @@ describe("IntegrityQueue", () => {
     });
     q.push(ev("screen_left", 1));
     q.push(ev("paste", 2));
-    expect(await q.flush()).toBe(true);
+    expect(await q.flush()).toBe("empty");
     expect(sent).toEqual(["screen_left@1", "paste@2"]);
     expect(q.size).toBe(0);
   });
@@ -140,10 +140,10 @@ describe("IntegrityQueue", () => {
     });
     q.push(ev("camera_lost", 1));
     q.push(ev("camera_restored", 2));
-    expect(await q.flush()).toBe(false);
+    expect(await q.flush()).toBe("failed");
     expect(q.size).toBe(2);
     online = true;
-    expect(await q.flush()).toBe(true);
+    expect(await q.flush()).toBe("empty");
     expect(sent).toEqual([1, 2]);
   });
 
@@ -152,9 +152,26 @@ describe("IntegrityQueue", () => {
     const q = new IntegrityQueue(async () => ++calls > 1);
     q.push(ev("paste", 1));
     q.push(ev("paste", 2));
-    expect(await q.flush()).toBe(false);
+    expect(await q.flush()).toBe("failed");
     expect(q.size).toBe(2);
-    expect(await q.flush()).toBe(true);
+    expect(await q.flush()).toBe("empty");
+  });
+
+  it("reports busy, not failure, when a flush is already running, and still sends the new event", async () => {
+    let release: () => void = () => {};
+    const sent: number[] = [];
+    const q = new IntegrityQueue(async (e) => {
+      if (e.at === 1) await new Promise<void>((r) => (release = r));
+      sent.push(e.at);
+      return true;
+    });
+    q.push(ev("screen_left", 1));
+    const running = q.flush();
+    q.push(ev("screen_left", 2));
+    expect(await q.flush()).toBe("busy");
+    release();
+    expect(await running).toBe("empty");
+    expect(sent).toEqual([1, 2]);
   });
 
   it("caps its size", () => {

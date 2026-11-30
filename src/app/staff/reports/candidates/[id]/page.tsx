@@ -15,7 +15,7 @@ import { isUnreadByAi, readableRationale } from "@/lib/scoring";
 import { MIN_REASON_LENGTH, MAX_REASON_LENGTH, canChangeScore, isAutoScored, isScoreAdmin } from "@/lib/score-change";
 import { RadarChart } from "@/components/charts";
 import { PrintButton } from "@/components/print-button";
-import { buildExecutiveSummary, categoryRollups, computeBenchmark, potentialFromCompetencies, talentBoxFor } from "@/lib/reporting";
+import { benchmarkPeerScores, buildExecutiveSummary, categoryRollups, computeBenchmark, potentialFromCompetencies, talentBoxFor } from "@/lib/reporting";
 import { DECISION_OPTIONS, PURPOSE_META, normalizePurpose } from "@/lib/purpose";
 import { orgToday } from "@/lib/deadline";
 import { Callout } from "@/components/ui/Callout";
@@ -101,6 +101,8 @@ export default async function CandidateReviewPage({
     .from("candidate_assessments")
     .select("id, overall_score")
     .eq("assessment_id", ca.assessment_id)
+    // Other candidates only: the same person's other attempts are not peers.
+    .neq("candidate_id", ca.candidate_id)
     .not("overall_score", "is", null);
 
   // Role-profile bar: per-competency target levels set on this assessment's
@@ -208,7 +210,10 @@ export default async function CandidateReviewPage({
   const meetingBar = targeted.filter((l) => l.score >= (l.target as number));
   const byCategory = categoryRollups(competencyLines);
 
-  const peerScores = ((peerScoresRaw || []) as { id: string; overall_score: number }[]).map((p) => p.overall_score);
+  const peerScores = benchmarkPeerScores(
+    ca.overall_score,
+    ((peerScoresRaw || []) as { id: string; overall_score: number }[]).map((p) => p.overall_score)
+  );
   const benchmark = computeBenchmark(ca.overall_score, peerScores);
 
   // Design-execution-plan Phase 5 / T5.1: typed once here (was previously

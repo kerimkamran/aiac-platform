@@ -44,6 +44,19 @@ export type Benchmark = {
   delta: number | null;
 };
 
+/**
+ * The scores to benchmark one attempt against: every other candidate's
+ * scored attempts at the test, plus this attempt itself (computeBenchmark
+ * counts the subject among the peers). The same person's other attempts are
+ * left out, so a retake is never compared with its own earlier result.
+ * `othersScores` must already exclude the candidate's rows.
+ */
+export function benchmarkPeerScores(ownScore: number | null, othersScores: (number | null)[]): number[] {
+  const out = othersScores.filter((s): s is number => typeof s === "number");
+  if (typeof ownScore === "number") out.push(ownScore);
+  return out;
+}
+
 export function computeBenchmark(score: number | null, peerScores: number[]): Benchmark {
   const clean = peerScores.filter((s) => typeof s === "number" && !Number.isNaN(s));
   const peerCount = clean.length;

@@ -7,16 +7,16 @@
 --      audit log entry has been written.
 --   2. candidate_assessments: overall_score, feedback_released_at, and a move
 --      to status 'scored' can be written directly through the API only by an
---      admin role (hr_admin, org_admin, system_admin). Recruiters and hiring
---      managers keep the one direct write they use: recording a decision
---      (status -> 'reviewed' from submitted/scored/reviewed). The service
---      role (server scoring) and SECURITY DEFINER functions (start/submit,
---      which run as their owner) are not affected.
+--      admin role (hr_admin, org_admin, system_admin). Other callers may not
+--      change status at all, except the one direct write the app uses:
+--      recording a decision (status -> 'reviewed' from
+--      submitted/scored/reviewed). A non-admin insert must be 'invited'.
+--      The service role (server scoring) and SECURITY DEFINER functions
+--      (start/submit, which run as their owner) are not affected.
 --   3. Candidates no longer read candidate_responses directly. The rows
 --      carry ai_rationale, ai_score and reviewer_note, and old multiple-choice
---      rationales name the correct option. The candidate's PDF reads only
---      what it prints through my_result_responses(), once the result has
---      been reviewed and released.
+--      rationales name the correct option. There is no candidate-facing
+--      function for answers either: per-answer scores would reveal the key.
 
 -- ---------------------------------------------------------------------------
 -- 1. Score change history
@@ -70,7 +70,7 @@ begin
   if tg_op = 'INSERT' then
     if new.overall_score is not null
        or new.feedback_released_at is not null
-       or new.status::text in ('scored', 'reviewed') then
+       or new.status::text <> 'invited' then
       raise exception 'Only an admin can set a result' using errcode = '42501';
     end if;
     return new;
@@ -82,15 +82,15 @@ begin
   if new.feedback_released_at is distinct from old.feedback_released_at then
     raise exception 'Only an admin can release feedback' using errcode = '42501';
   end if;
+  -- The only status change a non-admin may make directly is recording a
+  -- decision (submitReview): a finished attempt moves to 'reviewed'. Every
+  -- other move (start, submit, scoring, reopening) goes through the server
+  -- or a SECURITY DEFINER function.
   if new.status is distinct from old.status then
-    if new.status::text = 'scored' then
-      raise exception 'Only the server can mark an attempt as scored' using errcode = '42501';
-    end if;
-    -- Recording a decision (submitReview) moves a finished attempt to
-    -- 'reviewed'; any staff member may do that.
-    if new.status::text = 'reviewed'
-       and not (public.is_staff() and old.status::text in ('submitted', 'scored', 'reviewed')) then
-      raise exception 'This attempt cannot be marked as reviewed' using errcode = '42501';
+    if not (new.status::text = 'reviewed'
+            and public.is_staff()
+            and old.status::text in ('submitted', 'scored', 'reviewed')) then
+      raise exception 'This status change is not allowed' using errcode = '42501';
     end if;
   end if;
   return new;
@@ -103,7 +103,7 @@ create trigger ca_guard_result_columns
   for each row execute function public.guard_ca_result_columns();
 
 -- ---------------------------------------------------------------------------
--- 3. Candidates read their answers only through a function
+-- 3. Candidates do not read their answers directly
 -- ---------------------------------------------------------------------------
 
 drop policy if exists "responses: own or staff read" on public.candidate_responses;
@@ -111,26 +111,7 @@ drop policy if exists "responses: staff read" on public.candidate_responses;
 create policy "responses: staff read" on public.candidate_responses for select to authenticated
   using (public.is_staff());
 
--- What the candidate copy of the PDF prints: the answer and its final score.
--- No rationale, no AI score, no reviewer note. Only for the caller's own
--- attempt, and only once it is reviewed and the feedback is released (the
--- same gate as the result page and the PDF route).
-create or replace function public.my_result_responses(p_candidate_assessment_id uuid)
-returns table (question_id uuid, response_text text, selected_option text, score numeric)
-language sql
-stable
-security definer
-set search_path = public
-as $$
-  select r.question_id, r.response_text, r.selected_option, r.score
-  from public.candidate_responses r
-  join public.candidate_assessments ca on ca.id = r.candidate_assessment_id
-  where r.candidate_assessment_id = p_candidate_assessment_id
-    and ca.candidate_id = auth.uid()
-    and ca.status::text = 'reviewed'
-    and ca.feedback_released_at is not null
-  order by r.created_at, r.id;
-$$;
-
-revoke all on function public.my_result_responses(uuid) from public, anon;
-grant execute on function public.my_result_responses(uuid) to authenticated;
+-- No candidate-facing answer function: the per-answer scores would let a
+-- candidate rebuild the answer key after release. Dropped in case an earlier
+-- draft of this file created it.
+drop function if exists public.my_result_responses(uuid);
