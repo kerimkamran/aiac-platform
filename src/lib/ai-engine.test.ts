@@ -45,3 +45,26 @@ describe("callEngine cut-off detection", () => {
     expect(r.usage).toMatchObject({ inputTokens: 10, outputTokens: 20 });
   });
 });
+
+describe("callEngine request limits", () => {
+  const ok = (body: unknown) => new Response(JSON.stringify(body), { status: 200 });
+
+  it("sends an explicit max_tokens to Kimi and Fugu", async () => {
+    const fetchMock = vi.fn(async () => ok({ choices: [{ finish_reason: "stop", message: { content: "{}" } }] }));
+    vi.stubGlobal("fetch", fetchMock);
+    await callEngine("kimi", "k", "sys", "user");
+    await callEngine("fugu", "k", "sys", "user");
+    for (const call of fetchMock.mock.calls as unknown as [string, RequestInit][]) {
+      expect(JSON.parse(String(call[1].body)).max_tokens).toBe(16000);
+    }
+  });
+
+  it("switches Claude thinking off so the output budget goes to the answer", async () => {
+    const fetchMock = vi.fn(async () => ok({ stop_reason: "end_turn", content: [{ type: "text", text: "{}" }] }));
+    vi.stubGlobal("fetch", fetchMock);
+    await callEngine("claude", "k", "sys", "user");
+    const body = JSON.parse(String((fetchMock.mock.calls[0] as unknown as [string, RequestInit])[1].body));
+    expect(body.thinking).toEqual({ type: "disabled" });
+    expect(body.max_tokens).toBe(16000);
+  });
+});

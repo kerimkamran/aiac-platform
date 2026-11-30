@@ -13,6 +13,13 @@ export type EngineKey = "claude" | "fugu" | "kimi";
 // larger generations; cut-offs are now detected and reported instead.
 export const CLAUDE_MAX_TOKENS = 16000;
 
+// Fugu and Kimi get an explicit output limit too. Without one, a provider
+// default (possibly small) decides when the answer is cut off. Kimi's
+// moonshot-v1-32k shares a 32k window between input and output, and the
+// largest prompt we send (playbook + 20,000 characters of context) stays well
+// under 16k tokens, so 16000 fits.
+export const OPENAI_COMPAT_MAX_TOKENS = 16000;
+
 export class AiOutputError extends Error {
   readonly code: "cut_off" | "no_content" | "bad_json" | "timeout";
   constructor(message: string, code: AiOutputError["code"]) {
@@ -28,7 +35,7 @@ export type EngineResult = { text: string; usage: EngineUsage };
 
 // Staff-facing message. Never includes provider response bodies.
 const CUT_OFF_MESSAGE =
-  "The AI response was cut off before it finished, so nothing was saved. Try fewer competencies, or a shorter request, and generate again.";
+  "The AI response was cut off before it finished, so nothing was saved. Generate again; if it keeps happening, shorten the job description or notes.";
 
 // Maps a provider failure to a message staff can act on. The provider's own
 // response body can name keys, models or account details, so it is logged on
@@ -44,7 +51,7 @@ export function friendlyProviderError(label: string, status: number, body: strin
 // Stops a stuck call before the page's own time limit does, so staff see a
 // clear message instead of a blank failure, and retries do not pile up.
 const ENGINE_TIMEOUT_MS = 240_000;
-const TIMEOUT_MESSAGE = "The AI took too long to answer, so nothing was saved. Try again, or use fewer competencies.";
+const TIMEOUT_MESSAGE = "The AI took too long to answer, so nothing was saved. Wait a minute and generate again.";
 
 async function timedFetch(url: string, init: RequestInit): Promise<Response> {
   try {
@@ -88,6 +95,12 @@ export async function callEngine(
       body: JSON.stringify({
         model,
         max_tokens: options.maxTokens ?? CLAUDE_MAX_TOKENS,
+        // claude-sonnet-5 thinks (adaptive) when `thinking` is omitted, and
+        // thinking tokens count against max_tokens. These calls ask for JSON
+        // of a known size, so thinking is switched off: the whole output budget
+        // goes to the answer and the call finishes sooner. Sonnet 5 accepts
+        // {type: "disabled"} (Claude API reference, cached 2026-11-03).
+        thinking: { type: "disabled" },
         system,
         messages: [{ role: "user", content: user }],
       }),
@@ -113,6 +126,7 @@ export async function callEngine(
   const label = isKimi ? "Kimi" : "Sakana Fugu";
   const body: Record<string, unknown> = {
     model,
+    max_tokens: options.maxTokens ?? OPENAI_COMPAT_MAX_TOKENS,
     messages: [
       { role: "system", content: system },
       { role: "user", content: user },

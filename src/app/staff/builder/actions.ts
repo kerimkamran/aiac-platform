@@ -11,7 +11,8 @@ import {
   generateAssessmentContent,
   regenerateQuestion,
   translateAssessmentText,
-  LENGTH_TOTALS,
+  questionTotalFor,
+  timeLimitFor,
   type AssessmentLength,
   type QuestionMix,
   type GenerationLanguage,
@@ -19,6 +20,8 @@ import {
 } from "@/lib/generation";
 import { normalizePurpose as normalizePurposeKey } from "@/lib/purpose";
 import { prepareContext, type ContextItem, MAX_REFERENCE_FILES, REFERENCE_FILE_MAX_CHARS } from "@/lib/ai-context";
+import { MAX_COMPETENCIES } from "./new/types";
+import { sectionMinimumProblems } from "@/lib/publish-checks";
 import { LEVELS, isLevelKey, includesLeadership, levelLabelFor, type LevelKey } from "@/lib/levels";
 
 export type AssessmentPurpose = "hiring" | "promotion" | "development";
@@ -156,6 +159,20 @@ export async function publishAssessment(assessmentId: string, formData?: FormDat
   await requireStaff();
   const supabase = await createClient();
   const reviewed = formData?.get("reviewed") === "on";
+
+  // At least 3 questions per competency section (quality standard). Checked
+  // here before the database publish, which does not know this rule.
+  const { data: sections } = await supabase
+    .from("assessment_sections")
+    .select("title, competency_id, questions(id)")
+    .eq("assessment_id", assessmentId);
+  const problems = sectionMinimumProblems(
+    (sections || []).map((s) => ({ title: s.title, competency_id: s.competency_id, questionCount: ((s.questions as unknown[]) || []).length }))
+  );
+  if (problems.length > 0) {
+    redirect(`/staff/builder/${assessmentId}?error=` + encodeURIComponent(problems.join(" ")));
+  }
+
   const { error } = await supabase.rpc("publish_assessment", { p_assessment_id: assessmentId, p_reviewed: reviewed });
   if (error) {
     redirect(`/staff/builder/${assessmentId}?error=` + encodeURIComponent(error.message));
@@ -359,8 +376,8 @@ async function insertGeneratedAssessment(
 ) {
   const { data: org } = await supabase.from("organizations").select("id").limit(1).single();
 
-  const totalQuestions = params.generated.sections.reduce((n, s) => n + s.questions.length, 0);
-  const timeLimitMinutes = Math.max(20, totalQuestions * 5);
+  // About 4 minutes per multiple-choice item and 8 per open item.
+  const timeLimitMinutes = timeLimitFor(params.generated.sections.flatMap((s) => s.questions));
   const passMark = LEVELS[params.level].passMark;
 
   const { data: assessment, error } = await supabase
@@ -489,6 +506,13 @@ export async function generateDraft(input: DraftInput): Promise<DraftResult> {
   if (title.length < 2) return { ok: false, error: "Type the job title first.", emptyDraftAllowed: false };
   if (!isLevelKey(input.level)) return { ok: false, error: "Choose a level.", emptyDraftAllowed: false };
   if (input.competencyIds.length === 0) return { ok: false, error: "Choose at least one competency.", emptyDraftAllowed: false };
+  if (new Set(input.competencyIds).size > MAX_COMPETENCIES) {
+    return {
+      ok: false,
+      error: `A test can measure at most ${MAX_COMPETENCIES} competencies. You chose ${new Set(input.competencyIds).size}. Remove some and try again.`,
+      emptyDraftAllowed: false,
+    };
+  }
 
   // Governance runs before anything is written or sent to an engine.
   let policy: AiPolicy | null = null;
@@ -617,13 +641,27 @@ export async function generateDraft(input: DraftInput): Promise<DraftResult> {
       language: input.language,
       level: input.level,
       purpose: input.purpose,
-      questionTotal: LENGTH_TOTALS[input.length],
+      // The chosen Length is a floor: at least 3 items per competency.
+      questionTotal: questionTotalFor(input.length, levelComps.length),
       mix: input.mix,
       position: { title },
       context: contextItems,
     });
     if (result.report.droppedQuestions > 0) {
       warnings.push(`${result.report.droppedQuestions} question(s) were rejected as invalid and left out.`);
+    }
+    const nameOf = (code: string) => levelComps.find((c) => c.code === code)?.name ?? code;
+    const short = result.report.shortCompetencies ?? [];
+    if (short.length > 0) {
+      warnings.push(
+        `Fewer than 3 usable questions came back for: ${short
+          .map((c) => `${nameOf(c.code)} (${c.count === 0 ? "none" : c.count})`)
+          .join(", ")}. Add questions to those sections, or generate again, before publishing.`
+      );
+    }
+    const noMcq = (result.report.noMcqCompetencies ?? []).filter((code) => !short.some((c) => c.code === code));
+    if (noMcq.length > 0) {
+      warnings.push(`No multiple-choice question came back for: ${noMcq.map(nameOf).join(", ")}. Consider adding one to each.`);
     }
 
     const newId = await insertGeneratedAssessment(supabase, {
@@ -641,7 +679,12 @@ export async function generateDraft(input: DraftInput): Promise<DraftResult> {
     });
     await finishGenerationRun(supabase, runId, {
       assessmentId: newId,
-      usage: { ...result.usage, dropped: result.report.droppedQuestions },
+      usage: {
+        ...result.usage,
+        dropped: result.report.droppedQuestions,
+        calls: result.calls,
+        short: (result.report.shortCompetencies ?? []).map((c) => c.code),
+      },
     });
     revalidatePath("/staff/builder");
     return { ok: true, assessmentId: newId, warnings };

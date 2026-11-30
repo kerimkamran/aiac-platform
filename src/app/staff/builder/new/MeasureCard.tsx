@@ -1,10 +1,12 @@
 "use client";
 
 import { includesLeadership, type LevelKey } from "@/lib/levels";
-import { LENGTH_TOTALS, type AssessmentLength, type GenerationLanguage, type QuestionMix } from "@/lib/generation";
+import { useState } from "react";
+import { LENGTH_TOTALS, MIN_ITEMS_PER_COMPETENCY, questionTotalFor, type AssessmentLength, type GenerationLanguage, type QuestionMix } from "@/lib/generation";
 import type { EngineKey } from "@/lib/ai-engine";
 import type { AssessmentPurpose } from "../actions";
-import { MAX_COMPETENCIES, type CatalogCompetency, type CatalogEngine } from "./types";
+import { groupByJobFamily } from "@/lib/job-families";
+import { MAX_COMPETENCIES, type CatalogCompetency, type CatalogEngine, type FamilyLink, type JobFamily } from "./types";
 
 const PURPOSES: { value: AssessmentPurpose; label: string }[] = [
   { value: "hiring", label: "Hiring" },
@@ -52,6 +54,8 @@ export function MeasureCard({
   customTitle,
   setCustomTitle,
   draftCount,
+  jobFamilies,
+  familyLinks,
 }: {
   competencies: CatalogCompetency[];
   competencyIds: string[];
@@ -72,8 +76,18 @@ export function MeasureCard({
   customTitle: string;
   setCustomTitle: (v: string) => void;
   draftCount: number;
+  jobFamilies: JobFamily[];
+  familyLinks: FamilyLink[];
 }) {
+  const [functionalQuery, setFunctionalQuery] = useState("");
   const groups = CATEGORY_ORDER.map((cat) => ({ cat, items: competencies.filter((c) => c.category === cat) })).filter((g) => g.items.length > 0);
+  const functionalGroups = groupByJobFamily(
+    competencies.filter((c) => c.category === "Functional"),
+    jobFamilies,
+    familyLinks,
+    functionalQuery
+  );
+  const totalQuestions = questionTotalFor(length, competencyIds.length);
   const selectedLeadership = competencies.some((c) => c.category === "Leadership" && competencyIds.includes(c.id));
   const leadershipApplies = levelsIncluded.some((l) => includesLeadership(l));
   const atLimit = competencyIds.length >= MAX_COMPETENCIES;
@@ -83,6 +97,31 @@ export function MeasureCard({
   function toggleCompetency(id: string) {
     if (competencyIds.includes(id)) setCompetencyIds(competencyIds.filter((x) => x !== id));
     else if (!atLimit) setCompetencyIds([...competencyIds, id]);
+  }
+
+  function renderOption(c: CatalogCompetency, groupKey: string) {
+    const on = competencyIds.includes(c.id);
+    const disabled = !on && atLimit;
+    return (
+      <label
+        key={`${groupKey}:${c.id}`}
+        className={`flex items-start gap-2.5 text-sm rounded-xl border px-3 py-2 ${
+          on ? "border-accent bg-accent-soft" : "border-line bg-surface"
+        } ${disabled ? "opacity-50" : "cursor-pointer"}`}
+      >
+        <input
+          type="checkbox"
+          checked={on}
+          disabled={disabled}
+          onChange={() => toggleCompetency(c.id)}
+          className="mt-0.5 w-4 h-4 accent-[color:var(--brand)]"
+        />
+        <span>
+          <span className="font-medium text-foreground">{c.name}</span>
+          {c.description && <span className="block text-xs text-muted line-clamp-2">{c.description}</span>}
+        </span>
+      </label>
+    );
   }
 
   return (
@@ -95,43 +134,39 @@ export function MeasureCard({
       </header>
 
       <div className="space-y-4">
-        {groups.map((g) => (
-          <fieldset key={g.cat} className="space-y-2">
-            <legend className="text-xs font-semibold text-muted mb-1">{g.cat}</legend>
-            <div className="grid sm:grid-cols-2 gap-2">
-              {g.items.map((c) => {
-                const on = competencyIds.includes(c.id);
-                const disabled = !on && atLimit;
-                return (
-                  <label
-                    key={c.id}
-                    className={`flex items-start gap-2.5 text-sm rounded-xl border px-3 py-2 ${
-                      on ? "border-accent bg-accent-soft" : "border-line bg-surface"
-                    } ${disabled ? "opacity-50" : "cursor-pointer"}`}
-                  >
-                    <input
-                      type="checkbox"
-                      checked={on}
-                      disabled={disabled}
-                      onChange={() => toggleCompetency(c.id)}
-                      className="mt-0.5 w-4 h-4 accent-[color:var(--brand)]"
-                    />
-                    <span>
-                      <span className="font-medium text-foreground">{c.name}</span>
-                      {c.description && <span className="block text-xs text-muted line-clamp-2">{c.description}</span>}
-                    </span>
-                  </label>
-                );
-              })}
-            </div>
-          </fieldset>
-        ))}
+        {groups.map((g) =>
+          g.cat === "Functional" ? (
+            <fieldset key={g.cat} className="space-y-2">
+              <legend className="text-xs font-semibold text-muted mb-1">{g.cat}</legend>
+              <input
+                type="search"
+                value={functionalQuery}
+                onChange={(e) => setFunctionalQuery(e.target.value)}
+                placeholder="Search functional competencies"
+                aria-label="Search functional competencies"
+                className="w-full bg-surface border border-line-control rounded-xl px-3.5 py-2 text-sm placeholder:text-muted focus:outline-none focus:ring-2 focus:ring-accent"
+              />
+              {functionalGroups.length === 0 && <p className="text-xs text-muted">No functional competency matches that search.</p>}
+              {functionalGroups.map((fg) => (
+                <div key={fg.key} className="space-y-2">
+                  {fg.label && <p className="text-xs font-semibold text-foreground">{fg.label}</p>}
+                  <div className="grid sm:grid-cols-2 gap-2">{fg.items.map((c) => renderOption(c, fg.key))}</div>
+                </div>
+              ))}
+            </fieldset>
+          ) : (
+            <fieldset key={g.cat} className="space-y-2">
+              <legend className="text-xs font-semibold text-muted mb-1">{g.cat}</legend>
+              <div className="grid sm:grid-cols-2 gap-2">{g.items.map((c) => renderOption(c, g.cat))}</div>
+            </fieldset>
+          )
+        )}
         {selectedLeadership && !leadershipApplies && (
           <p className="text-xs text-warning bg-warning-soft rounded-lg px-3 py-2">
             Leadership competencies are only used for Manager, Director and C-level drafts. They will be left out of the Entry and Senior drafts.
           </p>
         )}
-        {atLimit && <p className="text-xs text-muted">Up to {MAX_COMPETENCIES} competencies per draft keeps each assessment focused.</p>}
+        {atLimit && <p className="text-xs text-muted">A test can measure up to {MAX_COMPETENCIES} competencies.</p>}
       </div>
 
       <div className="grid sm:grid-cols-2 gap-5">
@@ -145,6 +180,11 @@ export function MeasureCard({
               </label>
             ))}
           </div>
+          {totalQuestions > LENGTH_TOTALS[length] && (
+            <p className="text-xs text-muted">
+              Each competency gets at least {MIN_ITEMS_PER_COMPETENCY} questions, so this test will have about {totalQuestions} questions.
+            </p>
+          )}
         </div>
 
         <div className="space-y-2">

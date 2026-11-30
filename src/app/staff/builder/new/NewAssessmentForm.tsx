@@ -10,9 +10,9 @@ import { RoleLevelPicker } from "./RoleLevelPicker";
 import { ContextCard } from "./ContextCard";
 import { MeasureCard } from "./MeasureCard";
 import { GenerationProgress } from "./GenerationProgress";
-import { LENGTH_TOTALS, type AssessmentLength, type GenerationLanguage, type QuestionMix } from "@/lib/generation";
+import { questionTotalFor, type AssessmentLength, type GenerationLanguage, type QuestionMix } from "@/lib/generation";
 import type { EngineKey } from "@/lib/ai-engine";
-import { EMPTY_ROLE_CONTEXT, MAX_COMPETENCIES, type CatalogCompetency, type CatalogEngine, type Combo, type Job, type OneOff, type RoleContext } from "./types";
+import { EMPTY_ROLE_CONTEXT, MAX_COMPETENCIES, type CatalogCompetency, type CatalogEngine, type Combo, type FamilyLink, type Job, type JobFamily, type OneOff, type RoleContext } from "./types";
 import { buttonClass } from "@/components/ui/Button";
 import { ProgressBar } from "@/components/ui";
 
@@ -71,7 +71,11 @@ export function NewAssessmentForm({
   canUseAi,
   aiDisabledReason,
   quota,
+  jobFamilies = [],
+  familyLinks = [],
 }: {
+  jobFamilies?: JobFamily[];
+  familyLinks?: FamilyLink[];
   competencies: CatalogCompetency[];
   engines: CatalogEngine[];
   defaultEngine: EngineKey;
@@ -365,6 +369,8 @@ export function NewAssessmentForm({
           engines={engines}
           defaultEngine={defaultEngine}
           levelsIncluded={levels}
+          jobFamilies={jobFamilies}
+          familyLinks={familyLinks}
         />
       )}
 
@@ -398,7 +404,7 @@ export function NewAssessmentForm({
               <dd className="text-foreground">{chosenCompetencies.map((c) => c.name).join(", ")}</dd>
               <dt className="text-muted">Purpose and length</dt>
               <dd className="text-foreground capitalize">
-                {purpose}, {length} ({LENGTH_TOTALS[length]} questions)
+                {purpose}, {length} (about {questionTotalFor(length, competencyIds.length)} questions)
               </dd>
               <dt className="text-muted">Language</dt>
               <dd className="text-foreground">{language === "en" ? "English" : language === "az" ? "Azərbaycan dili" : "Русский"}</dd>

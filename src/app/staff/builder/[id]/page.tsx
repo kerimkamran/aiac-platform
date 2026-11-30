@@ -136,6 +136,8 @@ export default async function BuilderDetailPage({
   const publishChecks: PublishCheck[] = publishChecksFor({
     sections: (sections || []).map((s) => ({
       target_score: s.target_score,
+      title: s.title,
+      competency_id: s.competency_id,
       questions: (s.questions || []) as unknown as CheckQuestion[],
     })),
   });

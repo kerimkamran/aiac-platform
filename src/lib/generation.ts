@@ -38,15 +38,85 @@ export type GenerationReport = {
   // Valid questions left out only because the test would have been longer than
   // the Length the reviewer chose. Not an error, so counted separately.
   trimmedQuestions?: number;
+  // Requested competencies that ended with fewer than MIN_ITEMS_PER_COMPETENCY
+  // usable questions (count 0 means none came back), or with no multiple-choice
+  // question. Filled by shapeGenerated.
+  shortCompetencies?: { code: string; count: number }[];
+  noMcqCompetencies?: string[];
 };
 
 export type GenerationLanguage = "en" | "az" | "ru";
 export type QuestionMix = "balanced" | "scenarios" | "open";
 export type AssessmentPurposeKey = "hiring" | "promotion" | "development";
 
-export const MIN_TOTAL_QUESTIONS = 10;
 export const LENGTH_TOTALS = { short: 10, standard: 14, deep: 20 } as const;
 export type AssessmentLength = keyof typeof LENGTH_TOTALS;
+
+// Quality standard (owner decision 7): every competency is measured by at
+// least three items, and at least one of them is a scored multiple-choice item.
+export const MIN_ITEMS_PER_COMPETENCY = 3;
+
+// The test length follows the competencies: the chosen Length is a floor, and
+// it grows to competencies x 3 so every competency can get its three items.
+export function questionTotalFor(length: AssessmentLength, competencyCount: number): number {
+  return Math.max(LENGTH_TOTALS[length], competencyCount * MIN_ITEMS_PER_COMPETENCY);
+}
+
+// How many questions each competency gets so the total is reached.
+export function questionsPerCompetencyFor(total: number, competencyCount: number): number {
+  if (competencyCount <= 0) return MIN_ITEMS_PER_COMPETENCY;
+  return Math.max(MIN_ITEMS_PER_COMPETENCY, Math.ceil(total / competencyCount));
+}
+
+// Time limit derived from the item types: a situational multiple-choice item
+// takes about 4 minutes, an open written answer about 8. Never under 20 min.
+export const MINUTES_PER_MCQ = 4;
+export const MINUTES_PER_OPEN = 8;
+export const MIN_TIME_LIMIT_MINUTES = 20;
+export function timeLimitFor(questions: { type: string }[]): number {
+  const minutes = questions.reduce((n, q) => n + (q.type === "mcq" ? MINUTES_PER_MCQ : MINUTES_PER_OPEN), 0);
+  return Math.max(MIN_TIME_LIMIT_MINUTES, minutes);
+}
+
+// Generation is split into several smaller engine calls so a 12-competency
+// test fits the output limit and the 240 s timeout. Each call covers at most
+// CHUNK_SIZE competencies; CHUNK_CONCURRENCY calls run at once (12
+// competencies make 4 chunks, so they all run in one wave).
+export const CHUNK_SIZE = 3;
+export const CHUNK_CONCURRENCY = 4;
+// A failed or short chunk is retried only if the retry can still start this
+// soon after generation began, so a retry does not push the request past the
+// page's 300 s limit (engine calls time out at 240 s).
+export const RETRY_WINDOW_MS = 150_000;
+
+export function chunkCompetencies<T>(items: T[], size = CHUNK_SIZE): T[][] {
+  const out: T[][] = [];
+  for (let i = 0; i < items.length; i += size) out.push(items.slice(i, i + size));
+  return out;
+}
+
+// Runs fn over items with at most `limit` running at a time. Results keep the
+// input order. Each result is settled, so one failure does not lose the rest.
+export async function mapWithConcurrency<T, R>(
+  items: T[],
+  limit: number,
+  fn: (item: T, index: number) => Promise<R>
+): Promise<PromiseSettledResult<R>[]> {
+  const results: PromiseSettledResult<R>[] = new Array(items.length);
+  let next = 0;
+  const worker = async () => {
+    while (next < items.length) {
+      const i = next++;
+      try {
+        results[i] = { status: "fulfilled", value: await fn(items[i], i) };
+      } catch (reason) {
+        results[i] = { status: "rejected", reason };
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.max(1, Math.min(limit, items.length)) }, worker));
+  return results;
+}
 
 const OPTIONS_PER_MCQ = 4;
 
@@ -108,7 +178,7 @@ Rules you must follow:
 
 {"sections": [{"competencyCode": string${options.language === "en" ? "" : ', "sectionTitle": string'}, "questions": [{"type": "mcq" | "text", "prompt": string, "options"?: [{"text": string, "correct"?: boolean}]}]}]}
 ${options.language === "en" ? "" : "\nsectionTitle is the competency name translated into the test language, at most 60 characters. competencyCode stays exactly as given.\n"}
-Generate about ${questionsPerCompetency} questions per competency provided. The assessment must contain at least ${MIN_TOTAL_QUESTIONS} questions in total across all competencies — this is a hard requirement.${LANGUAGE_INSTRUCTION[options.language]}`;
+Generate exactly ${questionsPerCompetency} questions for EACH competency provided, in one section per competency. Every competency must have at least ${MIN_ITEMS_PER_COMPETENCY} questions, and at least one of them must be a multiple-choice question — this is a hard requirement.${LANGUAGE_INSTRUCTION[options.language]}`;
 }
 
 // Mechanical quality gate for situational-judgment options (the master prompt
@@ -244,9 +314,12 @@ export function validateGenerated(data: unknown): { assessment: GeneratedAssessm
 
 // Fits the model's answer to what was asked for: sections whose competency code
 // was not in the request are dropped (their questions counted as dropped),
-// repeated codes are merged into one section, and the total is trimmed to the
-// chosen length by taking from the longest section first, so every competency
-// keeps its share.
+// repeated codes are merged into one section, sections follow the order of
+// the request, and the total is trimmed to the chosen length by taking from
+// the longest section first. Trimming never takes a section below
+// MIN_ITEMS_PER_COMPETENCY and never removes its last multiple-choice item.
+// Competencies that came back short (or with no multiple-choice item) are
+// reported by code.
 export function shapeGenerated(
   assessment: GeneratedAssessment,
   report: GenerationReport,
@@ -269,29 +342,140 @@ export function shapeGenerated(
     if (sec.sectionTitle && !titles.has(code)) titles.set(code, sec.sectionTitle);
   }
 
-  const sections: GeneratedSection[] = [...merged.entries()].map(([competencyCode, questions]) => ({
-    competencyCode,
-    ...(titles.has(competencyCode) ? { sectionTitle: titles.get(competencyCode) } : {}),
-    questions,
-  }));
+  const order = [...new Set(allowedCodes)];
+  const sections: GeneratedSection[] = order
+    .filter((code) => merged.has(code))
+    .map((competencyCode) => ({
+      competencyCode,
+      ...(titles.has(competencyCode) ? { sectionTitle: titles.get(competencyCode) } : {}),
+      questions: merged.get(competencyCode)!,
+    }));
+
+  // The index of the last question that can go without breaking the section's
+  // minimums, or -1 when none can.
+  const removable = (s: GeneratedSection): number => {
+    if (s.questions.length <= MIN_ITEMS_PER_COMPETENCY) return -1;
+    const mcqs = s.questions.filter((q) => q.type === "mcq").length;
+    for (let i = s.questions.length - 1; i >= 0; i--) {
+      if (s.questions[i].type !== "mcq" || mcqs > 1) return i;
+    }
+    return -1;
+  };
+
   let count = sections.reduce((n, s) => n + s.questions.length, 0);
   let trimmed = 0;
   while (count > total) {
-    let longest = sections[0];
-    for (const s of sections) if (s.questions.length > longest.questions.length) longest = s;
-    if (!longest || longest.questions.length <= 1) break;
-    longest.questions.pop();
+    let pick: GeneratedSection | null = null;
+    for (const s of sections) {
+      if (removable(s) === -1) continue;
+      if (!pick || s.questions.length > pick.questions.length) pick = s;
+    }
+    if (!pick) break;
+    pick.questions.splice(removable(pick), 1);
     count -= 1;
     trimmed += 1;
   }
 
+  const shortCompetencies = order
+    .map((code) => ({ code, count: merged.get(code)?.length ?? 0 }))
+    .filter((c) => c.count < MIN_ITEMS_PER_COMPETENCY);
+  const noMcqCompetencies = sections.filter((s) => !s.questions.some((q) => q.type === "mcq")).map((s) => s.competencyCode);
+
   return {
     assessment: { sections },
-    report: { droppedQuestions: dropped.count, droppedReasons: dropped.reasons, trimmedQuestions: trimmed },
+    report: {
+      droppedQuestions: dropped.count,
+      droppedReasons: dropped.reasons,
+      trimmedQuestions: trimmed,
+      shortCompetencies,
+      noMcqCompetencies,
+    },
   };
 }
 
-export type GenerationResult = { assessment: GeneratedAssessment; report: GenerationReport; usage: EngineUsage };
+// Joins the results of several chunk calls into one draft. Shaping happens
+// afterwards, so repeated codes are merged there.
+export function mergeGenerated(parts: { assessment: GeneratedAssessment; report: GenerationReport }[]): {
+  assessment: GeneratedAssessment;
+  report: GenerationReport;
+} {
+  return {
+    assessment: { sections: parts.flatMap((p) => p.assessment.sections) },
+    report: {
+      droppedQuestions: parts.reduce((n, p) => n + p.report.droppedQuestions, 0),
+      droppedReasons: parts.flatMap((p) => p.report.droppedReasons),
+    },
+  };
+}
+
+function sumUsage(usages: EngineUsage[]): EngineUsage {
+  const add = (k: "inputTokens" | "outputTokens") =>
+    usages.some((u) => typeof u[k] === "number") ? usages.reduce((n, u) => n + (u[k] ?? 0), 0) : undefined;
+  return { model: usages[0]?.model ?? "", inputTokens: add("inputTokens"), outputTokens: add("outputTokens") };
+}
+
+export type GenerationResult = {
+  assessment: GeneratedAssessment;
+  report: GenerationReport;
+  usage: EngineUsage;
+  // Engine calls made (chunks plus retries), for the run log.
+  calls: number;
+};
+
+type ChunkOutcome = { assessment: GeneratedAssessment; report: GenerationReport; usages: EngineUsage[]; calls: number };
+
+// A chunk is "short" when any of its competencies has fewer than three usable
+// items or no multiple-choice item. Short and failed chunks get one retry.
+function chunkIsShort(r: { report: GenerationReport }): boolean {
+  return (r.report.shortCompetencies?.length ?? 0) > 0 || (r.report.noMcqCompetencies?.length ?? 0) > 0;
+}
+
+function chunkScore(r: { assessment: GeneratedAssessment; report: GenerationReport }): number {
+  const usable = r.assessment.sections.reduce((n, s) => n + Math.min(s.questions.length, MIN_ITEMS_PER_COMPETENCY), 0);
+  return usable * 10 - (r.report.shortCompetencies?.length ?? 0) - (r.report.noMcqCompetencies?.length ?? 0);
+}
+
+export type ChunkCall = (competencies: CompetencyForPrompt[]) => Promise<{ text: string; usage: EngineUsage }>;
+
+// Generates one chunk of competencies with one retry when the call fails or
+// comes back short. The better of the two answers is kept.
+export async function generateChunk(
+  call: ChunkCall,
+  competencies: CompetencyForPrompt[],
+  canRetry: () => boolean = () => true
+): Promise<ChunkOutcome> {
+  const codes = competencies.map((c) => c.code);
+  const attempt = async () => {
+    const { text, usage } = await call(competencies);
+    const validated = validateGenerated(extractJson(text));
+    const shaped = shapeGenerated(validated.assessment, validated.report, codes, Number.POSITIVE_INFINITY);
+    return { ...shaped, usage };
+  };
+
+  let first: Awaited<ReturnType<typeof attempt>> | null = null;
+  let firstError: unknown = null;
+  try {
+    first = await attempt();
+    if (!chunkIsShort(first)) return { assessment: first.assessment, report: first.report, usages: [first.usage], calls: 1 };
+  } catch (e) {
+    firstError = e;
+  }
+
+  if (!canRetry()) {
+    if (first) return { assessment: first.assessment, report: first.report, usages: [first.usage], calls: 1 };
+    throw firstError;
+  }
+
+  try {
+    const second = await attempt();
+    const usages = first ? [first.usage, second.usage] : [second.usage];
+    const best = first && chunkScore(first) > chunkScore(second) ? first : second;
+    return { assessment: best.assessment, report: best.report, usages, calls: 2 };
+  } catch (e) {
+    if (first) return { assessment: first.assessment, report: first.report, usages: [first.usage], calls: 2 };
+    throw firstError ?? e;
+  }
+}
 
 export async function generateAssessmentContent(
   engine: EngineKey,
@@ -301,32 +485,61 @@ export async function generateAssessmentContent(
 ): Promise<GenerationResult> {
   if (competencies.length === 0) throw new Error("No competencies were selected for generation.");
 
-  // Ask for more than the target so that rejected questions still leave enough.
-  const questionsPerCompetency = Math.max(2, Math.ceil((options.questionTotal * 1.2) / competencies.length));
+  const perCompetency = questionsPerCompetencyFor(options.questionTotal, competencies.length);
+  // One extra per competency so rejected questions still leave enough.
+  const requestPerCompetency = perCompetency + 1;
+  const system = systemInstructions(requestPerCompetency, options);
+  const call: ChunkCall = (chunk) => callEngine(engine, apiKey, system, buildUserPrompt(chunk, options));
 
-  const { text, usage } = await callEngine(
-    engine,
-    apiKey,
-    systemInstructions(questionsPerCompetency, options),
-    buildUserPrompt(competencies, options)
-  );
+  return runChunkedGeneration(call, competencies, options.questionTotal);
+}
 
-  const validated = validateGenerated(extractJson(text));
+// The chunked pipeline, separated from the engine so it can be tested with a
+// fake call: split, run CHUNK_CONCURRENCY at a time, merge, shape to length.
+export async function runChunkedGeneration(
+  call: ChunkCall,
+  competencies: CompetencyForPrompt[],
+  questionTotal: number,
+  now: () => number = Date.now
+): Promise<GenerationResult> {
+  const startedAt = now();
+  const canRetry = () => now() - startedAt < RETRY_WINDOW_MS;
+  const chunks = chunkCompetencies(competencies);
+  const settled = await mapWithConcurrency(chunks, CHUNK_CONCURRENCY, (chunk) => generateChunk(call, chunk, canRetry));
+
+  const ok = settled.flatMap((r) => (r.status === "fulfilled" ? [r.value] : []));
+  if (ok.length === 0) {
+    const firstFailure = settled.find((r): r is PromiseRejectedResult => r.status === "rejected");
+    throw firstFailure?.reason instanceof Error ? firstFailure.reason : new Error("Generation failed.");
+  }
+
+  const merged = mergeGenerated(ok);
   const { assessment, report } = shapeGenerated(
-    validated.assessment,
-    validated.report,
+    merged.assessment,
+    merged.report,
     competencies.map((c) => c.code),
-    options.questionTotal
+    questionTotal
   );
 
   const totalQuestions = assessment.sections.reduce((n, s) => n + s.questions.length, 0);
-  if (totalQuestions < MIN_TOTAL_QUESTIONS) {
+  if (totalQuestions === 0) {
     throw new Error(
-      `Only ${totalQuestions} usable questions came back (need at least ${MIN_TOTAL_QUESTIONS}; ${report.droppedQuestions} were rejected as invalid). Try again, or select more competencies.`
+      `No usable questions came back (${report.droppedQuestions} were rejected as invalid), so nothing was saved. Generate again.`
     );
   }
 
-  return { assessment, report, usage };
+  // Every requested competency keeps a section, even an empty one, so a
+  // competency that came back with nothing is visible in the draft (and the
+  // publish gate blocks it) instead of silently disappearing.
+  const byCode = new Map(assessment.sections.map((s) => [s.competencyCode, s]));
+  const sections = competencies.map((c) => byCode.get(c.code) ?? { competencyCode: c.code, questions: [] });
+
+  return {
+    assessment: { sections },
+    report,
+    usage: sumUsage(ok.flatMap((o) => o.usages)),
+    calls: ok.reduce((n, o) => n + o.calls, 0) + settled.filter((r) => r.status === "rejected").length,
+  };
 }
 
 // ---------------------------------------------------------------------------

@@ -1,3 +1,4 @@
+import Link from "next/link";
 import { createClient } from "@/lib/supabase/server";
 import { PageHeader, Card, Icon } from "@/components/ui";
 import { updateEmailTemplate, uploadEmailImage, removeEmailImage, updateEngineSettings, clearEngineKey } from "./actions";
@@ -62,6 +63,16 @@ export default async function SettingsPage({
       />
 
       <ToastFromParams specs={TOAST_SPECS} />
+
+      <Card className="p-6 mb-6 flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <p className="text-sm font-bold text-foreground">Job families</p>
+          <p className="text-xs text-muted">Group the Functional competencies by job family for New test.</p>
+        </div>
+        <Link href="/staff/settings/job-families" className={buttonClass({ variant: "secondary", size: "md" })}>
+          Manage job families
+        </Link>
+      </Card>
 
       <Card className="p-6 mb-6">
         <p className="text-sm font-bold text-foreground mb-1 flex items-center gap-2">
