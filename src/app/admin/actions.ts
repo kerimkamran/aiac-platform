@@ -267,11 +267,14 @@ export async function saveSettings(key: string, formData: FormData) {
       mfa_required_roles: formData.getAll("mfa_required_roles").map(String),
     };
   } else if (key === "ai") {
+    // The default engine is set on AI engines (Batch 35), so it is kept here.
+    const { data: current } = await supabase.from("app_settings").select("value").eq("key", "ai").maybeSingle();
+    const currentModel = (current?.value as { model?: unknown } | null)?.model;
     value = {
       scoring_enabled: formData.get("scoring_enabled") === "on",
       allowed_roles: formData.getAll("allowed_roles").map(String),
       monthly_quota: Number(formData.get("monthly_quota") || 1000),
-      model: str(formData, "model") || "claude",
+      model: typeof currentModel === "string" && currentModel ? currentModel : "claude",
     };
   } else if (key === "data_governance") {
     value = {
@@ -283,22 +286,6 @@ export async function saveSettings(key: string, formData: FormData) {
   await supabase.from("app_settings").upsert({ key, value, updated_by: admin.id, updated_at: new Date().toISOString() });
   await logAudit({ module: "settings", action: "updated", targetType: "settings", targetId: key, details: value });
   revalidatePath(`/admin/${key === "data_governance" ? "data-governance" : key === "ai" ? "ai-governance" : "security"}`);
-}
-
-// Whether an engine may receive job descriptions and reference files. Off by
-// default for every engine except Claude (set in migration 0014).
-export async function setEngineContextConsent(engineKey: string, formData: FormData) {
-  const admin = await requirePermission("settings", "update");
-  if (engineKey !== "claude" && engineKey !== "fugu" && engineKey !== "kimi") return;
-  const supabase = await createClient();
-  const allow = formData.get("allow_context") === "on";
-  await supabase
-    .from("generation_engines")
-    .update({ allow_context: allow, updated_by: admin.id, updated_at: new Date().toISOString() })
-    .eq("key", engineKey);
-  await logAudit({ module: "ai", action: "engine_context_updated", targetType: "generation_engine", targetId: engineKey, details: { allow_context: allow } });
-  revalidatePath("/admin/ai-governance");
-  revalidatePath("/staff/builder/new");
 }
 
 /* ---------------- Notifications ---------------- */

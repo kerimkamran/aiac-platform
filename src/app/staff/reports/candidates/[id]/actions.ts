@@ -5,11 +5,13 @@ import { DECISION_OPTIONS, normalizePurpose } from "@/lib/purpose";
 import { createClient } from "@/lib/supabase/server";
 import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
-import { requireRole, STAFF_ROLES, logAudit } from "@/lib/authz";
+import { requireRole, STAFF_ROLES, getSessionProfile, logAudit, logAuditOrThrow } from "@/lib/authz";
+import { SCORE_ADMIN_ROLES, canChangeScore, checkScoreChange } from "@/lib/score-change";
 import { clampExtra } from "@/lib/exam-time";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { recomputeTotals } from "@/lib/score-attempt";
-import { pickLang } from "@/lib/email";
+import { emailConfigured, pickLang, resultPath, resultReadyEmail, resultReadyNotice, sendEmail } from "@/lib/email";
+import { canReleaseResult, mailErrorCode, releaseOutcome } from "@/lib/result-release";
 
 export async function submitReview(candidateAssessmentId: string, formData: FormData) {
   await requireRole(...STAFF_ROLES);
@@ -146,50 +148,146 @@ export async function requestManagerSignoff(candidateAssessmentId: string) {
   revalidatePath(`/staff/reports/candidates/${candidateAssessmentId}`);
 }
 
-export async function deleteProctoringRecording(candidateAssessmentId: string, recordingId: string, storagePath: string | null) {
-  await requireRole(...STAFF_ROLES);
+// Deleting a recording destroys evidence, so it is an admin act (Batch 32):
+// hr_admin, org_admin or system_admin only. The file path is read from the
+// recording row of this attempt, never taken from the form, and the deletion
+// is recorded in the audit log before anything is removed.
+export async function deleteProctoringRecording(candidateAssessmentId: string, recordingId: string) {
+  const profile = await requireRole(...SCORE_ADMIN_ROLES);
   const supabase = await createClient();
+  const back = `/staff/reports/candidates/${candidateAssessmentId}`;
+  const fail = (m: string): never => redirect(`${back}?error=` + encodeURIComponent(m));
+
+  const { data: rec } = await supabase
+    .from("proctoring_recordings")
+    .select("id, storage_path, deleted_at")
+    .eq("id", recordingId)
+    .eq("candidate_assessment_id", candidateAssessmentId)
+    .maybeSingle();
+  if (!rec || rec.deleted_at) fail("That recording was not found for this attempt.");
+  const storagePath = (rec!.storage_path as string | null) ?? null;
+
+  try {
+    await logAuditOrThrow({
+      module: "reports",
+      action: "proctoring_recording_deleted",
+      targetType: "proctoring_recording",
+      targetId: recordingId,
+      details: { candidate_assessment_id: candidateAssessmentId, recording_id: recordingId, storage_path: storagePath, role: profile.role },
+    });
+  } catch {
+    fail("The recording was not deleted because the deletion could not be recorded in the audit log. Try again.");
+  }
 
   if (storagePath) {
-    await supabase.storage.from("proctoring").remove([storagePath]);
+    const { error: storageError } = await supabase.storage.from("proctoring").remove([storagePath]);
+    if (storageError) fail("The recording file could not be deleted: " + storageError.message);
   }
-  await supabase.from("proctoring_recordings").update({ deleted_at: new Date().toISOString() }).eq("id", recordingId);
+  const { error } = await supabase
+    .from("proctoring_recordings")
+    .update({ deleted_at: new Date().toISOString() })
+    .eq("id", recordingId)
+    .eq("candidate_assessment_id", candidateAssessmentId);
+  if (error) fail("The recording was not marked as deleted: " + error.message);
 
-  revalidatePath(`/staff/reports/candidates/${candidateAssessmentId}`);
+  revalidatePath(back);
 }
 
 // Releases the developmental feedback view to the candidate (Phase 2).
 // Admin-only: this is a deliberate, auditable act -- candidates always see
 // their scores once reviewed, but the growth-framed feedback narrative only
 // appears after an admin decides the process is complete.
+// Release the result to the candidate and tell them (Batch 33, UAT U6).
+// One click: sets feedback_released_at (which unlocks the full report), sends
+// an in-app notice and the "Your result is ready" email in the test's
+// language, then tells the admin exactly what happened. The message never
+// says what was decided. Admins only (hr_admin, org_admin, system_admin,
+// matching is_admin_role() and the database trigger from 0028). Pressing it
+// again after a release sends the notice again without changing the date.
 export async function releaseFeedback(candidateAssessmentId: string) {
+  const back = `/staff/reports/candidates/${candidateAssessmentId}`;
+  const profile = await getSessionProfile();
+  if (!profile) redirect("/login");
+  if (profile.status !== "active" || !canReleaseResult(profile.role)) {
+    redirect(`${back}?error=` + encodeURIComponent("Only an HR admin can release a result."));
+  }
   const supabase = await createClient();
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
-  if (!user) redirect("/login");
-  const { data: profile } = await supabase.from("profiles").select("role").eq("id", user.id).single();
-  if (!profile || !["hr_admin", "system_admin"].includes(profile.role)) {
-    redirect(`/staff/reports/candidates/${candidateAssessmentId}?error=` + encodeURIComponent("Only admins can release feedback."));
-  }
 
-  const { error } = await supabase
+  const { data: ca, error: loadError } = await supabase
     .from("candidate_assessments")
-    .update({ feedback_released_at: new Date().toISOString() })
-    .eq("id", candidateAssessmentId);
-
-  if (error) {
-    redirect(`/staff/reports/candidates/${candidateAssessmentId}?error=` + encodeURIComponent(error.message));
+    .select(
+      "status, candidate_id, feedback_released_at, candidate:profiles!candidate_assessments_candidate_id_fkey(full_name, email), assessments(title, content_language)"
+    )
+    .eq("id", candidateAssessmentId)
+    .maybeSingle();
+  if (loadError) console.error("[release] could not load attempt", candidateAssessmentId, loadError);
+  if (!ca) redirect(`${back}?error=` + encodeURIComponent("This result could not be found."));
+  if (ca!.status !== "reviewed") {
+    redirect(`${back}?error=` + encodeURIComponent("Record a decision before releasing the result."));
   }
+
+  const firstRelease = !ca!.feedback_released_at;
+  if (firstRelease) {
+    const { error } = await supabase
+      .from("candidate_assessments")
+      .update({ feedback_released_at: new Date().toISOString() })
+      .eq("id", candidateAssessmentId);
+    if (error) redirect(`${back}?error=` + encodeURIComponent("The result was not released: " + error.message));
+  }
+
+  const candidate = ca!.candidate as unknown as { full_name: string | null; email: string | null } | null;
+  const test = ca!.assessments as unknown as { title: string | null; content_language: string | null } | null;
+  const lang = pickLang(test?.content_language);
+  const title = test?.title || "Vantage";
+
+  const notice = resultReadyNotice({ lang, title });
+  const { error: noticeErr } = await supabase.rpc("notify_user", {
+    p_user_id: ca!.candidate_id,
+    p_title: notice.title,
+    p_body: notice.body,
+    p_link: resultPath(candidateAssessmentId),
+  });
+  const noticeError = noticeErr ? noticeErr.message : null;
+
+  const configured = emailConfigured();
+  let emailError: string | null = null;
+  if (configured) {
+    if (!candidate?.email) {
+      emailError = "the candidate has no email address";
+    } else {
+      emailError = await sendEmail({
+        to: candidate.email,
+        ...resultReadyEmail({ lang, name: candidate.full_name || "", title, id: candidateAssessmentId }),
+      });
+    }
+  }
+  const outcome = releaseOutcome({ emailConfigured: configured, emailError });
+  // The full mail-server text can quote the candidate's address: it goes to
+  // the server log and the audit log, and only a short code goes in the URL.
+  const mailCode = emailError ? mailErrorCode(emailError) : null;
+  if (emailError) console.error(`[release] result email for attempt ${candidateAssessmentId} failed (${mailCode}): ${emailError}`);
 
   await logAudit({
     module: "reports",
-    action: "feedback_released",
+    action: firstRelease ? "feedback_released" : "result_notice_resent",
     targetId: candidateAssessmentId,
-    details: { candidate_assessment_id: candidateAssessmentId },
+    targetUserId: ca!.candidate_id,
+    details: {
+      candidate_assessment_id: candidateAssessmentId,
+      email: outcome,
+      email_error: emailError,
+      email_error_code: mailCode,
+      email_language: lang,
+      in_app_notice: noticeError ? "failed" : "sent",
+      in_app_error: noticeError,
+    },
   });
 
-  revalidatePath(`/staff/reports/candidates/${candidateAssessmentId}`);
+  revalidatePath(back);
+  const qs = new URLSearchParams({ released: outcome });
+  if (mailCode) qs.set("mailCode", mailCode);
+  if (noticeError) qs.set("noticeError", noticeError.slice(0, 300));
+  redirect(`${back}?${qs.toString()}#release`);
 }
 
 // Extra time for one candidate (Clear Horizon D4, migration 0018). Staff only;
@@ -232,14 +330,17 @@ export async function setDeadline(candidateAssessmentId: string, formData: FormD
 
 // A reviewer confirms (agree) or corrects (change) the score for one answer.
 // Confirming clears the "needs review" flag. A change keeps the AI's score in
-// ai_score, saves the reason, and recalculates the candidate's totals. Written
-// with the server key because candidates' score rows are not writable by users.
+// ai_score, saves the reason, adds a row to response_score_changes (0028) and
+// recalculates the candidate's totals. Written with the server key because
+// candidates' score rows are not writable by users.
+//
+// Batch 32 (UAT U4): a multiple-choice score is set by the answer key; only
+// hr_admin, org_admin and system_admin may change it (checkScoreChange). Every
+// change and every confirmation is written to the audit log first; if that
+// write fails, nothing is changed.
 export async function reviewAnswer(candidateAssessmentId: string, responseId: string, formData: FormData) {
-  await requireRole(...STAFF_ROLES);
+  const profile = await requireRole(...STAFF_ROLES);
   const supabase = await createClient();
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
   const back = `/staff/reports/candidates/${candidateAssessmentId}`;
   const fail = (m: string): never => redirect(`${back}?error=` + encodeURIComponent(m));
 
@@ -249,46 +350,105 @@ export async function reviewAnswer(candidateAssessmentId: string, responseId: st
     .eq("id", candidateAssessmentId)
     .maybeSingle();
   if (!target) fail("That assessment was not found.");
-  if (target!.candidate_id === user!.id) fail("This is your own assessment. Another reviewer needs to review it.");
+  if (target!.candidate_id === profile.id) fail("This is your own assessment. Another reviewer needs to review it.");
   if (!["scored", "reviewed"].includes(target!.status)) fail("This assessment is not ready for review yet.");
 
   const admin = createAdminClient();
   if (!admin) fail("Reviewing answers needs the server key to be set up. Ask your administrator.");
   const db = admin!;
 
-  const { data: row } = await db
+  const { data: rowData } = await db
     .from("candidate_responses")
-    .select("id, score, ai_score")
+    .select("id, score, ai_score, questions(question_type)")
     .eq("id", responseId)
     .eq("candidate_assessment_id", candidateAssessmentId)
     .maybeSingle();
-  if (!row) fail("That answer was not found.");
+  if (!rowData) fail("That answer was not found.");
+  const row = rowData as unknown as { id: string; score: number | null; ai_score: number | null; questions: { question_type: string } | null };
+  const questionType = row.questions?.question_type ?? null;
+  const from = row.score === null ? null : Number(row.score);
+  const auditBase = {
+    module: "reports",
+    targetType: "candidate_response",
+    targetId: responseId,
+    targetUserId: target!.candidate_id as string,
+  };
+  const recordOrFail = async (action: string, details: Record<string, unknown>) => {
+    try {
+      await logAuditOrThrow({ ...auditBase, action, details });
+    } catch {
+      fail("Nothing was saved because the change could not be recorded in the audit log. Try again.");
+    }
+  };
 
   const mode = String(formData.get("mode") || "agree");
   const now = new Date().toISOString();
   if (mode === "change") {
-    const next = Number(formData.get("score"));
-    const note = String(formData.get("note") || "").trim();
-    if (!Number.isFinite(next) || next < 0 || next > 100) fail("The score must be a number from 0 to 100.");
-    if (note.length < 5) fail("Say briefly why you changed the score.");
+    const check = checkScoreChange({ role: profile.role, questionType, score: formData.get("score"), note: formData.get("note") });
+    if (!check.ok) {
+      if (!canChangeScore(profile.role, questionType)) {
+        await logAudit({
+          ...auditBase,
+          action: "answer_score_changed",
+          result: "denied",
+          details: { response_id: responseId, candidate_assessment_id: candidateAssessmentId, question_type: questionType, role: profile.role },
+        });
+      }
+      fail(check.error);
+    }
+    const ok = check as Extract<typeof check, { ok: true }>;
+    if (from !== null && ok.score === Math.round(from)) fail("That is already the score. Use Agree to confirm it.");
+
+    const details = {
+      response_id: responseId,
+      candidate_assessment_id: candidateAssessmentId,
+      question_type: questionType,
+      from,
+      to: ok.score,
+      note: ok.note,
+    };
+    await recordOrFail("answer_score_changed", details);
+
+    const { error: historyError } = await db.from("response_score_changes").insert({
+      response_id: responseId,
+      candidate_assessment_id: candidateAssessmentId,
+      changed_by: profile.id,
+      from_score: from,
+      to_score: ok.score,
+      note: ok.note,
+    });
+    if (historyError) {
+      await logAudit({ ...auditBase, action: "answer_score_changed", result: "error", details: { ...details, stage: "history" } });
+      fail("The score was not changed: its history could not be saved. Has migration 0028 been run?");
+    }
+
     const { error } = await db
       .from("candidate_responses")
       .update({
-        ai_score: (row as { ai_score: number | null }).ai_score ?? (row as { score: number }).score,
-        score: Math.round(next),
-        reviewer_note: note,
-        reviewed_by: user!.id,
+        ai_score: row.ai_score ?? from,
+        score: ok.score,
+        reviewer_note: ok.note,
+        reviewed_by: profile.id,
         reviewed_at: now,
         needs_review: false,
       })
       .eq("id", responseId);
-    if (error) fail("The score was not saved. Has migration 0023 been run?");
+    if (error) {
+      await logAudit({ ...auditBase, action: "answer_score_changed", result: "error", details: { ...details, stage: "score" } });
+      fail("The score was not saved. Has migration 0023 been run?");
+    }
     const totals = await recomputeTotals(db, candidateAssessmentId);
     if (!totals.ok) fail(totals.error || "The totals could not be updated.");
   } else {
+    await recordOrFail("answer_score_confirmed", {
+      response_id: responseId,
+      candidate_assessment_id: candidateAssessmentId,
+      question_type: questionType,
+      score: from,
+    });
     const { error } = await db
       .from("candidate_responses")
-      .update({ reviewed_by: user!.id, reviewed_at: now, needs_review: false })
+      .update({ reviewed_by: profile.id, reviewed_at: now, needs_review: false })
       .eq("id", responseId);
     if (error) fail("The confirmation was not saved. Has migration 0023 been run?");
   }
@@ -310,40 +470,23 @@ export async function reviewAnswer(candidateAssessmentId: string, responseId: st
   );
 }
 
-// F6: after a decision, the reviewer chooses whether to tell the candidate.
-// The message is neutral on purpose -- it says the assessment has been
-// reviewed, never what was decided -- and is written in the test's language.
-const REVIEWED_NOTE = {
-  en: { title: (t: string) => `Your assessment has been reviewed: ${t}`, body: "The team has finished reviewing your answers. Sign in to see your next steps." },
-  az: { title: (t: string) => `Qiymətləndirməniz nəzərdən keçirildi: ${t}`, body: "Komanda cavablarınızı nəzərdən keçirdi. Növbəti addımları görmək üçün daxil olun." },
-  ru: { title: (t: string) => `Ваша оценка рассмотрена: ${t}`, body: "Команда завершила рассмотрение ваших ответов. Войдите, чтобы узнать дальнейшие шаги." },
-} as const;
-
-export async function tellCandidateReviewed(candidateAssessmentId: string) {
+// Live integrity flags (Batch 31): the events of one attempt and its status,
+// for the Integrity panel's 15-second refresh while the test is running.
+// Read with the staff member's own session, so RLS (is_staff) applies.
+export async function getIntegrityEvents(candidateAssessmentId: string): Promise<{
+  status: string | null;
+  rows: { id: string; kind: string; occurred_at: string; duration_ms: number | null; question_index: number | null }[];
+}> {
   await requireRole(...STAFF_ROLES);
   const supabase = await createClient();
-  const back = `/staff/reports/candidates/${candidateAssessmentId}`;
-
-  const { data: ca } = await supabase
-    .from("candidate_assessments")
-    .select("status, candidate_id, assessments(title, content_language)")
-    .eq("id", candidateAssessmentId)
-    .maybeSingle();
-  if (!ca || ca.status !== "reviewed") {
-    redirect(`${back}?error=` + encodeURIComponent("Record a decision before telling the candidate."));
-  }
-  const test = ca!.assessments as unknown as { title: string | null; content_language: string | null } | null;
-  const copy = REVIEWED_NOTE[pickLang(test?.content_language)];
-  const title = test?.title || "Vantage";
-
-  const { error } = await supabase.rpc("notify_user", {
-    p_user_id: ca!.candidate_id,
-    p_title: copy.title(title),
-    p_body: copy.body,
-    p_link: "/candidate",
-  });
-  if (error) redirect(`${back}?error=` + encodeURIComponent("The candidate could not be told: " + error.message));
-
-  await logAudit({ module: "reports", action: "candidate_told_reviewed", targetId: candidateAssessmentId, targetUserId: ca!.candidate_id, details: {} });
-  redirect(`${back}?told=1`);
+  const [{ data: ca }, { data: rows }] = await Promise.all([
+    supabase.from("candidate_assessments").select("status").eq("id", candidateAssessmentId).maybeSingle(),
+    supabase
+      .from("integrity_events")
+      .select("id, kind, occurred_at, duration_ms, question_index")
+      .eq("candidate_assessment_id", candidateAssessmentId)
+      .order("occurred_at", { ascending: true })
+      .limit(300),
+  ]);
+  return { status: (ca?.status as string | undefined) ?? null, rows: rows ?? [] };
 }

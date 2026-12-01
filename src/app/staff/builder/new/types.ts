@@ -14,9 +14,13 @@ export type RoleContext = {
 
 export const EMPTY_ROLE_CONTEXT: RoleContext = { jobDescription: "", notes: "", files: [] };
 
+export type { JobFamily, FamilyLink } from "@/lib/job-families";
+
 export type OneOff = { name: string; text: string };
 
-export const MAX_COMPETENCIES = 8;
+// Owner decision 7: at most 12 competencies per test (generateDraft checks the
+// same limit on the server).
+export const MAX_COMPETENCIES = 12;
 
 export type Job = {
   status: "queued" | "running" | "done" | "failed";

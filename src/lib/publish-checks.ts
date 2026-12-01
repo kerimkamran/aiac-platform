@@ -1,11 +1,34 @@
 // The publish checklist shown on the draft and preview pages. Blocking items
 // disable Publish; warnings do not. publish_assessment() in the database
-// enforces the blocking rules again, so this is for the reviewer, not the gate.
+// enforces the MCQ rules again, and publishAssessment() checks the
+// per-competency minimum (sectionMinimumProblems) before calling it.
+
+import { answerKeyProblem } from "@/lib/answer-key";
 
 export type PublishCheck = { label: string; ok: boolean; blocking: boolean };
 
-export type CheckQuestion = { question_type: string; options: { correct?: boolean; text: string }[] | null };
-export type CheckSection = { target_score: number | null; questions: CheckQuestion[] };
+export type CheckQuestion = { question_type: string; options: { correct?: boolean; text: string; score?: number }[] | null };
+export type CheckSection = {
+  target_score: number | null;
+  questions: CheckQuestion[];
+  // Used by the per-competency minimum. A section with no competency (a
+  // hand-made section) is not held to it.
+  title?: string;
+  competency_id?: string | null;
+};
+
+// Quality standard: each competency is measured by at least three items.
+export const MIN_QUESTIONS_PER_COMPETENCY_SECTION = 3;
+
+// One message per competency section that has too few questions, naming it.
+export function sectionMinimumProblems(sections: { title: string; competency_id: string | null; questionCount: number }[]): string[] {
+  return sections
+    .filter((s) => s.competency_id && s.questionCount < MIN_QUESTIONS_PER_COMPETENCY_SECTION)
+    .map(
+      (s) =>
+        `"${s.title}" has ${s.questionCount} question${s.questionCount === 1 ? "" : "s"}; each competency needs at least ${MIN_QUESTIONS_PER_COMPETENCY_SECTION}.`
+    );
+}
 
 export function publishChecks(input: { sections: CheckSection[] }): PublishCheck[] {
   const { sections } = input;
@@ -13,9 +36,11 @@ export function publishChecks(input: { sections: CheckSection[] }): PublishCheck
   const questionCount = questions.length;
   const badMcq = questions.filter((q) => {
     if (q.question_type !== "mcq") return false;
-    const opts = (q.options || []).filter((o) => o.text && o.text.trim());
-    return opts.length < 2 || opts.filter((o) => o.correct).length !== 1;
+    // Same rule as publish_assessment() (0031): graded keys with exactly one
+    // best answer worth 100; legacy rows with one correct option still pass.
+    return answerKeyProblem(q.options) !== null;
   }).length;
+  const thin = sections.filter((s) => s.competency_id && s.questions.length < MIN_QUESTIONS_PER_COMPETENCY_SECTION);
 
   return [
     {
@@ -24,8 +49,16 @@ export function publishChecks(input: { sections: CheckSection[] }): PublishCheck
       blocking: true,
     },
     {
-      label: "Every multiple-choice question has at least two options and exactly one correct answer",
+      label: "Every multiple-choice question has at least two options, scores from 0 to 100 and exactly one best answer worth 100",
       ok: badMcq === 0,
+      blocking: true,
+    },
+    {
+      label:
+        thin.length === 0
+          ? `Every competency section has at least ${MIN_QUESTIONS_PER_COMPETENCY_SECTION} questions`
+          : `Needs at least ${MIN_QUESTIONS_PER_COMPETENCY_SECTION} questions: ${thin.map((s) => `${s.title ?? "Untitled section"} (${s.questions.length})`).join(", ")}`,
+      ok: thin.length === 0,
       blocking: true,
     },
     {

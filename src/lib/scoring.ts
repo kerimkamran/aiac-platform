@@ -1,22 +1,22 @@
 // Phase-2 scoring engine.
 //
-// MCQ scoring no longer lives here -- it's graded entirely inside Postgres
-// (see submit_mcq_answer() in supabase/migrations/0012_secure_mcq_scoring.sql)
-// so the correct option never has to travel through this server-side code,
-// closing the leak the Phase-1 README flagged ("MCQ options JSON, including
-// the correct flag, readable by authenticated candidates via the API").
+// MCQ scoring does not live here: multiple-choice answers are graded on the
+// server in score-attempt.ts from the stored answer key (graded keys with
+// partial credit, src/lib/answer-key.ts). The key never reaches the browser
+// (get_runner_questions returns only each option's key and text);
+// submit_mcq_answer() from 0012 is revoked (0021).
 //
 // Free-text scoring is now real LLM-based grading (AIAC-SRS Part 4's
-// Product Vision), reusing the same generation-engine credentials
-// (Claude/Sakana Fugu/Kimi) already configured for assessment generation --
-// see src/lib/generation.ts and get_engine_api_key_for_scoring() in the
-// migration above. If no engine is configured/enabled, or the call fails
+// Product Vision), using the engine the assessment was generated with, or the
+// current default engine when that one is switched off or removed
+// (pickScoringEngine in engine-config.ts; key read by
+// get_engine_api_key_for_scoring()). If no engine is configured/enabled, or the call fails
 // for any reason, scoring falls back to the original deterministic
 // heuristic rather than blocking the candidate's submission -- every
 // heuristic rationale still says so, and low-confidence scores are still
 // flagged for human reviewer confirmation (human-in-the-loop, Part 4).
 
-import { extractJson } from "./ai-engine";
+import { callEngine, extractJson, normalizeExtra, type EngineConfig } from "./ai-engine";
 import { LEVELS, type LevelKey } from "./levels";
 import { checkNonsense } from "./nonsense";
 
@@ -52,7 +52,8 @@ export type CompetencyContext = {
   targetLevel?: LevelKey | null;
 };
 
-export type ScoringEngine = "claude" | "fugu" | "kimi";
+// The engine an assessment is scored with: the one it was generated with.
+export type ScoringEngine = EngineConfig;
 
 /** Deterministic fallback -- used when no scoring engine is configured/enabled,
  *  or the AI call fails. Never blocks a submission on an outage.
@@ -158,101 +159,36 @@ function validateScoreResult(data: unknown): ScoreResult {
   return { score, rationale, needsReview };
 }
 
-async function callClaudeForScoring(
-  apiKey: string,
-  questionPrompt: string,
-  responseText: string,
-  competency: CompetencyContext
-): Promise<ScoreResult> {
-  const res = await fetch("https://api.anthropic.com/v1/messages", {
-    method: "POST",
-    headers: {
-      "content-type": "application/json",
-      "x-api-key": apiKey,
-      "anthropic-version": "2023-06-01",
-    },
-    body: JSON.stringify({
-      model: "claude-sonnet-5",
-      max_tokens: 1024,
-      system: scoringSystemPrompt(competency.targetLevel),
-      messages: [{ role: "user", content: buildScoringUserPrompt(questionPrompt, responseText, competency) }],
-    }),
-  });
+// Open-answer scoring asks for a short JSON object, so it gets a small output
+// budget. Engines that reason before answering (reasoning_effort, Gemini)
+// spend part of the budget on that, so they get more room.
+export const SCORING_MAX_TOKENS = 1024;
+export const SCORING_TIMEOUT_MS = 25_000;
 
-  if (!res.ok) {
-    const errText = await res.text().catch(() => "");
-    throw new Error(`Claude API error (${res.status}): ${errText.slice(0, 300)}`);
-  }
-
-  const data = (await res.json()) as { content?: { type: string; text?: string }[] };
-  const text = (data.content || []).find((c) => c.type === "text")?.text;
-  if (!text) throw new Error("Claude returned no text content.");
-  return validateScoreResult(extractJson(text));
+export function scoringMaxTokens(config: EngineConfig): number {
+  const extra = normalizeExtra(config.extra);
+  const reasons =
+    config.provider === "google" ||
+    !!(extra.scoring_reasoning_effort ?? extra.reasoning_effort) ||
+    extra.thinking === "adaptive" ||
+    (config.provider === "anthropic" && !extra.thinking);
+  return reasons ? 4096 : SCORING_MAX_TOKENS;
 }
 
-async function callFuguForScoring(
+async function callEngineForScoring(
+  config: EngineConfig,
   apiKey: string,
   questionPrompt: string,
   responseText: string,
   competency: CompetencyContext
 ): Promise<ScoreResult> {
-  const res = await fetch("https://api.sakana.ai/v1/chat/completions", {
-    method: "POST",
-    headers: {
-      "content-type": "application/json",
-      authorization: `Bearer ${apiKey}`,
-    },
-    body: JSON.stringify({
-      model: "fugu",
-      reasoning_effort: "medium",
-      messages: [
-        { role: "system", content: scoringSystemPrompt(competency.targetLevel) },
-        { role: "user", content: buildScoringUserPrompt(questionPrompt, responseText, competency) },
-      ],
-    }),
-  });
-
-  if (!res.ok) {
-    const errText = await res.text().catch(() => "");
-    throw new Error(`Sakana Fugu API error (${res.status}): ${errText.slice(0, 300)}`);
-  }
-
-  const data = (await res.json()) as { choices?: { message?: { content?: string } }[] };
-  const text = data.choices?.[0]?.message?.content;
-  if (!text) throw new Error("Sakana Fugu returned no message content.");
-  return validateScoreResult(extractJson(text));
-}
-
-async function callKimiForScoring(
-  apiKey: string,
-  questionPrompt: string,
-  responseText: string,
-  competency: CompetencyContext
-): Promise<ScoreResult> {
-  const res = await fetch("https://api.moonshot.ai/v1/chat/completions", {
-    method: "POST",
-    headers: {
-      "content-type": "application/json",
-      authorization: `Bearer ${apiKey}`,
-    },
-    body: JSON.stringify({
-      model: "moonshot-v1-32k",
-      temperature: 0.2,
-      messages: [
-        { role: "system", content: scoringSystemPrompt(competency.targetLevel) },
-        { role: "user", content: buildScoringUserPrompt(questionPrompt, responseText, competency) },
-      ],
-    }),
-  });
-
-  if (!res.ok) {
-    const errText = await res.text().catch(() => "");
-    throw new Error(`Kimi API error (${res.status}): ${errText.slice(0, 300)}`);
-  }
-
-  const data = (await res.json()) as { choices?: { message?: { content?: string } }[] };
-  const text = data.choices?.[0]?.message?.content;
-  if (!text) throw new Error("Kimi returned no message content.");
+  const { text } = await callEngine(
+    config,
+    apiKey,
+    scoringSystemPrompt(competency.targetLevel),
+    buildScoringUserPrompt(questionPrompt, responseText, competency),
+    { purpose: "scoring", maxTokens: scoringMaxTokens(config), timeoutMs: SCORING_TIMEOUT_MS }
+  );
   return validateScoreResult(extractJson(text));
 }
 
@@ -267,7 +203,7 @@ export async function scoreTextResponse(params: {
   questionPrompt: string;
   responseText: string;
   competency: CompetencyContext;
-  engine: ScoringEngine | null;
+  engine: EngineConfig | null;
   apiKey: string | null;
 }): Promise<ScoreResult> {
   const { questionPrompt, responseText, competency, engine, apiKey } = params;
@@ -278,10 +214,9 @@ export async function scoreTextResponse(params: {
 
   if (engine && apiKey) {
     try {
-      const call = engine === "claude" ? callClaudeForScoring : engine === "kimi" ? callKimiForScoring : callFuguForScoring;
-      return await call(apiKey, questionPrompt, responseText, competency);
+      return await callEngineForScoring(engine, apiKey, questionPrompt, responseText, competency);
     } catch (err) {
-      console.error(`AI scoring via ${engine} failed, falling back to the heuristic scorer:`, err);
+      console.error(`AI scoring via ${engine.key} failed, falling back to the heuristic scorer:`, err);
     }
   }
 

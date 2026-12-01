@@ -7,11 +7,14 @@ import { redirect } from "next/navigation";
 import { revalidatePath } from "next/cache";
 import { assertCanGenerate, AiPolicyError, loadAiPolicy, type AiPolicy } from "@/lib/ai-policy";
 import type { EngineKey } from "@/lib/ai-engine";
+import { isEngineKey } from "@/lib/engine-rules";
+import { loadEngineConfig, type LoadedEngine } from "@/lib/engine-config";
 import {
   generateAssessmentContent,
   regenerateQuestion,
   translateAssessmentText,
-  LENGTH_TOTALS,
+  questionTotalFor,
+  timeLimitFor,
   type AssessmentLength,
   type QuestionMix,
   type GenerationLanguage,
@@ -19,6 +22,9 @@ import {
 } from "@/lib/generation";
 import { normalizePurpose as normalizePurposeKey } from "@/lib/purpose";
 import { prepareContext, type ContextItem, MAX_REFERENCE_FILES, REFERENCE_FILE_MAX_CHARS } from "@/lib/ai-context";
+import { MAX_COMPETENCIES } from "./new/types";
+import { sectionMinimumProblems } from "@/lib/publish-checks";
+import { parseOptionForm, toStoredOptions, type KeyOption } from "@/lib/answer-key";
 import { LEVELS, isLevelKey, includesLeadership, levelLabelFor, type LevelKey } from "@/lib/levels";
 
 export type AssessmentPurpose = "hiring" | "promotion" | "development";
@@ -118,16 +124,13 @@ export async function addQuestion(sectionId: string, assessmentId: string, formD
   if (!Number.isFinite(weight) || weight <= 0) fail("The weight must be a number above zero.");
 
   // Same rules as editing a question (BLD-X-01): a multiple-choice question
-  // needs two options with text and exactly one correct answer, and the letters
-  // are re-assigned after blanks are dropped.
-  let options: { key: string; text: string; correct: boolean }[] | null = null;
+  // needs two options with text, a score from 0 to 100 on each and exactly one
+  // worth 100 (the best answer); letters are re-assigned after blanks are dropped.
+  let options: KeyOption[] | null = null;
   if (questionType === "mcq") {
-    const texts = (formData.getAll("option_text") as string[]).map((t) => String(t).trim());
-    const correctIndex = Number(formData.get("correct_option"));
-    const kept = texts.map((text, index) => ({ text, correct: index === correctIndex })).filter((o) => o.text.length > 0);
-    if (kept.length < 2) fail("A multiple-choice question needs at least two options.");
-    if (kept.filter((o) => o.correct).length !== 1) fail("Mark exactly one option as correct, and make sure it has text.");
-    options = kept.map((o, i) => ({ key: optionKey(i), text: o.text, correct: o.correct }));
+    const parsed = parseOptionForm(optionFormFields(formData));
+    if (!parsed.ok) fail(parsed.error);
+    options = parsed.options;
   }
 
   const { data: last } = await supabase
@@ -156,6 +159,20 @@ export async function publishAssessment(assessmentId: string, formData?: FormDat
   await requireStaff();
   const supabase = await createClient();
   const reviewed = formData?.get("reviewed") === "on";
+
+  // At least 3 questions per competency section (quality standard). Checked
+  // here before the database publish, which does not know this rule.
+  const { data: sections } = await supabase
+    .from("assessment_sections")
+    .select("title, competency_id, questions(id)")
+    .eq("assessment_id", assessmentId);
+  const problems = sectionMinimumProblems(
+    (sections || []).map((s) => ({ title: s.title, competency_id: s.competency_id, questionCount: ((s.questions as unknown[]) || []).length }))
+  );
+  if (problems.length > 0) {
+    redirect(`/staff/builder/${assessmentId}?error=` + encodeURIComponent(problems.join(" ")));
+  }
+
   const { error } = await supabase.rpc("publish_assessment", { p_assessment_id: assessmentId, p_reviewed: reviewed });
   if (error) {
     redirect(`/staff/builder/${assessmentId}?error=` + encodeURIComponent(error.message));
@@ -231,7 +248,7 @@ type EnginePolicy = { key: string; display_name: string; enabled: boolean; confi
 // Uses the engine the admin picked if it is valid, else the default model from
 // AI Governance.
 function chooseEngine(raw: string | null | undefined, fallback: EngineKey): EngineKey {
-  return raw === "claude" || raw === "fugu" || raw === "kimi" ? raw : fallback;
+  return isEngineKey(raw) ? raw : fallback;
 }
 
 // Records one AI generation attempt with its metadata (level, batch,
@@ -281,41 +298,31 @@ async function finishGenerationRun(
   });
 }
 
-function engineDisplayName(engine: "claude" | "fugu" | "kimi"): string {
-  if (engine === "claude") return "Claude";
-  if (engine === "kimi") return "Kimi";
-  return "Sakana Fugu";
+// The name staff see for an engine, from the staff-safe engine list.
+async function engineDisplayName(supabase: Awaited<ReturnType<typeof createClient>>, engineKey: EngineKey): Promise<string> {
+  const { data: rows } = await supabase.rpc("engine_policy_for_staff");
+  return ((rows || []) as EnginePolicy[]).find((e) => e.key === engineKey)?.display_name || "The AI engine";
 }
 
+// Loads the engine's settings and key together (src/lib/engine-config.ts).
 async function loadEngine(
   supabase: Awaited<ReturnType<typeof createClient>>,
-  engineKey: "claude" | "fugu" | "kimi"
-) {
-  // Read through the staff-safe function: generation_engines itself is
-  // admin-only, so a recruiter's direct read would come back empty.
-  const { data: rows } = await supabase.rpc("engine_policy_for_staff");
-  const engine = ((rows || []) as EnginePolicy[]).find((e) => e.key === engineKey) ?? null;
-
-  // The key itself lives in Supabase Vault (encrypted at rest), not on this
-  // row -- get_engine_api_key() is a SECURITY DEFINER RPC that decrypts it
-  // server-side only, re-checking is_staff() independently of this call site.
-  // The browser-callable key function is closed (migration 0022): the check that
-  // this person may use AI runs as them, and the key is read with the server's
-  // own key, so a signed-in user can never fetch it from the browser (BLD-B-25).
+  engineKey: EngineKey
+): Promise<LoadedEngine> {
+  // The key lives in Supabase Vault (encrypted at rest). The browser-callable
+  // key function is closed (migration 0022): the check that this person may
+  // use AI runs as them, and the key is read with the server's own key, so a
+  // signed-in user can never fetch it from the browser (BLD-B-25).
   const { data: allowed } = await supabase.rpc("can_use_ai");
   const admin = createAdminClient();
-  let apiKey: string | null = null;
-  if (allowed && admin) {
-    const { data } = await admin.rpc("get_engine_api_key_for_scoring", { p_engine_key: engineKey });
-    apiKey = (data as string | null) ?? null;
-  }
-
-  if (!engine || !engine.enabled || !engine.configured || !apiKey) {
+  const loaded = allowed && admin ? await loadEngineConfig(admin, engineKey) : null;
+  if (!loaded) {
+    const name = await engineDisplayName(supabase, engineKey);
     throw new Error(
-      `The ${engineDisplayName(engineKey)} engine isn't configured. Add an API key and enable it in Settings first.`
+      `${name === "The AI engine" ? name : `The ${name} engine`} isn't available: it has no API key or is switched off. Ask the Super Admin to check it in AI engines.`
     );
   }
-  return apiKey as string;
+  return loaded;
 }
 
 // Takes competency rows the caller already fetched (avoids a second round trip
@@ -359,8 +366,8 @@ async function insertGeneratedAssessment(
 ) {
   const { data: org } = await supabase.from("organizations").select("id").limit(1).single();
 
-  const totalQuestions = params.generated.sections.reduce((n, s) => n + s.questions.length, 0);
-  const timeLimitMinutes = Math.max(20, totalQuestions * 5);
+  // About 4 minutes per multiple-choice item and 8 per open item.
+  const timeLimitMinutes = timeLimitFor(params.generated.sections.flatMap((s) => s.questions));
   const passMark = LEVELS[params.level].passMark;
 
   const { data: assessment, error } = await supabase
@@ -417,7 +424,7 @@ async function insertGeneratedAssessment(
       return section.questions.map((q, qi) => {
         const options =
           q.type === "mcq" && q.options
-            ? q.options.map((o, oi) => ({ key: String.fromCharCode(65 + oi), text: o.text, correct: !!o.correct }))
+            ? toStoredOptions(q.options)
             : null;
         return {
           section_id: sectionId,
@@ -489,6 +496,13 @@ export async function generateDraft(input: DraftInput): Promise<DraftResult> {
   if (title.length < 2) return { ok: false, error: "Type the job title first.", emptyDraftAllowed: false };
   if (!isLevelKey(input.level)) return { ok: false, error: "Choose a level.", emptyDraftAllowed: false };
   if (input.competencyIds.length === 0) return { ok: false, error: "Choose at least one competency.", emptyDraftAllowed: false };
+  if (new Set(input.competencyIds).size > MAX_COMPETENCIES) {
+    return {
+      ok: false,
+      error: `A test can measure at most ${MAX_COMPETENCIES} competencies. You chose ${new Set(input.competencyIds).size}. Remove some and try again.`,
+      emptyDraftAllowed: false,
+    };
+  }
 
   // Governance runs before anything is written or sent to an engine.
   let policy: AiPolicy | null = null;
@@ -577,7 +591,7 @@ export async function generateDraft(input: DraftInput): Promise<DraftResult> {
     return { ok: false, error: e instanceof Error ? e.message : "The context couldn't be prepared.", emptyDraftAllowed: false };
   }
   if (!contextAllowed && hadContext) {
-    warnings.push(`${engineDisplayName(engineKey)} isn't approved for job descriptions or files, so this draft was generated from the competencies and level only.`);
+    warnings.push(`${await engineDisplayName(supabase, engineKey)} isn't approved for job descriptions or files, so this draft was generated from the competencies and level only.`);
   }
   if (prepared.trimmed.length > 0) warnings.push(`Trimmed to fit the context limit: ${prepared.trimmed.join(", ")}.`);
   if (prepared.redaction.emails + prepared.redaction.phones > 0) {
@@ -594,7 +608,7 @@ export async function generateDraft(input: DraftInput): Promise<DraftResult> {
 
   let runId: string | null = null;
   try {
-    const [apiKey, { data: comps }] = await Promise.all([
+    const [engine, { data: comps }] = await Promise.all([
       loadEngine(supabase, engineKey),
       supabase.from("competencies").select("id, code, name, category, description").in("id", input.competencyIds),
     ]);
@@ -613,17 +627,31 @@ export async function generateDraft(input: DraftInput): Promise<DraftResult> {
     });
 
     const competencies = await loadCompetenciesForPrompt(supabase, levelComps);
-    const result = await generateAssessmentContent(engineKey, apiKey, competencies, {
+    const result = await generateAssessmentContent(engine.config, engine.apiKey, competencies, {
       language: input.language,
       level: input.level,
       purpose: input.purpose,
-      questionTotal: LENGTH_TOTALS[input.length],
+      // The chosen Length is a floor: at least 3 items per competency.
+      questionTotal: questionTotalFor(input.length, levelComps.length),
       mix: input.mix,
       position: { title },
       context: contextItems,
     });
     if (result.report.droppedQuestions > 0) {
       warnings.push(`${result.report.droppedQuestions} question(s) were rejected as invalid and left out.`);
+    }
+    const nameOf = (code: string) => levelComps.find((c) => c.code === code)?.name ?? code;
+    const short = result.report.shortCompetencies ?? [];
+    if (short.length > 0) {
+      warnings.push(
+        `Fewer than 3 usable questions came back for: ${short
+          .map((c) => `${nameOf(c.code)} (${c.count === 0 ? "none" : c.count})`)
+          .join(", ")}. Add questions to those sections, or generate again, before publishing.`
+      );
+    }
+    const noMcq = (result.report.noMcqCompetencies ?? []).filter((code) => !short.some((c) => c.code === code));
+    if (noMcq.length > 0) {
+      warnings.push(`No multiple-choice question came back for: ${noMcq.map(nameOf).join(", ")}. Consider adding one to each.`);
     }
 
     const newId = await insertGeneratedAssessment(supabase, {
@@ -641,7 +669,12 @@ export async function generateDraft(input: DraftInput): Promise<DraftResult> {
     });
     await finishGenerationRun(supabase, runId, {
       assessmentId: newId,
-      usage: { ...result.usage, dropped: result.report.droppedQuestions },
+      usage: {
+        ...result.usage,
+        dropped: result.report.droppedQuestions,
+        calls: result.calls,
+        short: (result.report.shortCompetencies ?? []).map((c) => c.code),
+      },
     });
     revalidatePath("/staff/builder");
     return { ok: true, assessmentId: newId, warnings };
@@ -951,12 +984,20 @@ export async function setAssessmentArchived(assessmentId: string, archived: bool
 // Review tools (Phase 2)
 // ---------------------------------------------------------------------------
 
-function optionKey(index: number): string {
-  return String.fromCharCode(65 + index);
+// The option rows of the add/edit question forms, in order.
+function optionFormFields(formData: FormData) {
+  const all = (name: string) => (formData.getAll(name) as string[]).map((v) => String(v));
+  return {
+    texts: all("option_text"),
+    scores: all("option_score"),
+    failureTypes: all("option_failure_type"),
+    rationales: all("option_rationale"),
+  };
 }
 
 // Edits one question's prompt and, for multiple choice, its options and the
-// one correct answer. Blank options are dropped; the answer key is re-lettered.
+// graded answer key (a score per option, exactly one 100). Blank options are
+// dropped; the answer key is re-lettered.
 export async function updateQuestion(questionId: string, assessmentId: string, formData: FormData) {
   await requireStaff();
   const supabase = await createClient();
@@ -973,16 +1014,11 @@ export async function updateQuestion(questionId: string, assessmentId: string, f
   const prompt = String(formData.get("prompt") || "").trim();
   if (prompt.length < 10) fail("A question needs a prompt of at least 10 characters.");
 
-  let options: { key: string; text: string; correct: boolean }[] | null = null;
+  let options: KeyOption[] | null = null;
   if (question.question_type === "mcq") {
-    const texts = (formData.getAll("option_text") as string[]).map((t) => String(t).trim());
-    const correctIndex = Number(formData.get("correct_option"));
-    const kept = texts
-      .map((text, index) => ({ text, correct: index === correctIndex }))
-      .filter((o) => o.text.length > 0);
-    if (kept.length < 2) fail("A multiple-choice question needs at least two options.");
-    if (kept.filter((o) => o.correct).length !== 1) fail("Mark exactly one option as correct, and make sure it has text.");
-    options = kept.map((o, i) => ({ key: optionKey(i), text: o.text, correct: o.correct }));
+    const parsed = parseOptionForm(optionFormFields(formData));
+    if (!parsed.ok) fail(parsed.error);
+    options = parsed.options;
   }
 
   const { error } = await supabase.from("questions").update({ prompt, options }).eq("id", questionId);
@@ -1031,7 +1067,7 @@ export async function regenerateOneQuestion(questionId: string, assessmentId: st
   const positionTitle = assessment.vacancy_title || assessment.title;
   const context: ContextItem[] = [];
 
-  const [apiKey, { data: compRows }] = await Promise.all([
+  const [engine, { data: compRows }] = await Promise.all([
     loadEngine(supabase, engineKey).catch((e: Error) => fail(e.message)),
     supabase.from("competencies").select("id, code, name, category, description").eq("id", question.competency_id!),
   ]);
@@ -1049,7 +1085,8 @@ export async function regenerateOneQuestion(questionId: string, assessmentId: st
   });
 
   try {
-    const result = await regenerateQuestion(engineKey, apiKey as string, competency, {
+    const loadedEngine = engine as LoadedEngine;
+    const result = await regenerateQuestion(loadedEngine.config, loadedEngine.apiKey, competency, {
       language,
       level,
       purpose: normalizePurposeKey(assessment.purpose),
@@ -1065,7 +1102,7 @@ export async function regenerateOneQuestion(questionId: string, assessmentId: st
 
     const newOptions =
       result.question.type === "mcq" && result.question.options
-        ? result.question.options.map((o, i) => ({ key: optionKey(i), text: o.text, correct: !!o.correct }))
+        ? toStoredOptions(result.question.options)
         : null;
     const { error } = await supabase.from("questions").update({ prompt: result.question.prompt, options: newOptions }).eq("id", question!.id);
     if (error) throw new Error(error.message);
@@ -1118,7 +1155,7 @@ export async function createTranslatedVersion(assessmentId: string, formData: Fo
     id: string;
     question_type: string;
     prompt: string;
-    options: { key: string; text: string; correct?: boolean }[] | null;
+    options: KeyOption[] | null;
     weight: number;
     sequence: number;
     competency_id: string | null;
@@ -1133,9 +1170,9 @@ export async function createTranslatedVersion(assessmentId: string, formData: Fo
   if (items.length === 0) fail("There are no questions to translate yet.");
 
   const engineKey = chooseEngine(src!.engine, policy.defaultEngine);
-  let apiKey: string;
+  let engine: LoadedEngine;
   try {
-    apiKey = await loadEngine(supabase, engineKey);
+    engine = await loadEngine(supabase, engineKey);
   } catch (e) {
     fail(e instanceof Error ? e.message : "The AI engine isn't available.");
     return;
@@ -1154,8 +1191,8 @@ export async function createTranslatedVersion(assessmentId: string, formData: Fo
   let translated: Awaited<ReturnType<typeof translateAssessmentText>>;
   try {
     translated = await translateAssessmentText(
-      engineKey,
-      apiKey,
+      engine.config,
+      engine.apiKey,
       language,
       sectionList.map((s) => ({ id: s.id, title: s.title })),
       items
@@ -1215,7 +1252,9 @@ export async function createTranslatedVersion(assessmentId: string, formData: Fo
         const t = translated.questions[q.id];
         const options =
           q.question_type === "mcq" && q.options
-            ? q.options.map((o, oi) => ({ key: o.key, text: t?.options[oi] ?? o.text, correct: !!o.correct }))
+            ? // Only the text is translated: key, correct, score, failure
+              // type and the staff rationale are carried over unchanged.
+              q.options.map((o, oi) => ({ ...o, text: t?.options[oi] ?? o.text }))
             : null;
         return {
           section_id: newSections[i].id,

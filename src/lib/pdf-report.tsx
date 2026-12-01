@@ -110,10 +110,27 @@ export type ReportData = {
   } | null;
   submittedAt: string | null;
   tabSwitchCount?: number;
+  // Camera turned off or covered during the session (live integrity events).
+  cameraLostCount?: number;
   competencies: { name: string; category: string; score: number; level: string }[];
-  responses: { prompt: string; answer: string; score: number; rationale: string; needsReview?: boolean }[];
+  // changedFrom/reviewerNote: set when a reviewer changed the score; the
+  // report then prints the reviewer's reason, not the stale machine rationale.
+  responses: {
+    prompt: string;
+    answer: string;
+    score: number;
+    rationale: string;
+    needsReview?: boolean;
+    changedFrom?: number | null;
+    reviewerNote?: string | null;
+    // Multiple choice, staff copy only: the chosen option and what it is worth.
+    choice?: { key: string; kind: "full" | "partial" | "none"; score: number } | null;
+  }[];
   // Candidates get their own copy without the AI rationale and review flags (plan v2, section 9).
   showAiRationale?: boolean;
+  // The candidate's own copy (Batch 33): competency results only. Test items
+  // are staff-only, so the Response Detail section is left out entirely.
+  candidateCopy?: boolean;
   decisions: { decision: string; comment: string; reviewer: string; createdAt: string }[];
   generatedAt: string;
   // Language of the fixed wording; the downloader's own language (Batch 29).
@@ -243,6 +260,7 @@ export function CandidateReportDocument({ data }: { data: ReportData }) {
               {data.percentile !== null && data.percentile !== undefined ? c.peers(data.percentile, data.peerCount ?? 0, data.peerAvg ?? null) : ""}
               {data.boxLabel ? c.talentMatrix(data.boxLabel) : ""}
               {data.tabSwitchCount ? c.integrity(data.tabSwitchCount) : ""}
+              {data.cameraLostCount ? c.cameraIntegrity(data.cameraLostCount) : ""}
             </Text>
           </View>
         </View>
@@ -272,20 +290,26 @@ export function CandidateReportDocument({ data }: { data: ReportData }) {
           </View>
         ))}
 
+        {!data.candidateCopy && (
         <Text style={styles.sectionTitle} break>
           {c.responseDetail}
         </Text>
-        {data.responses.map((r, i) => (
+        )}
+        {!data.candidateCopy && data.responses.map((r, i) => (
           <View key={i} style={styles.questionBlock} wrap={false}>
             <Text style={styles.questionPrompt}>
               {i + 1}. {r.prompt}
             </Text>
             <Text style={styles.questionAnswer}>{r.answer || c.noAnswer}</Text>
+            {showRationale && r.choice && (
+              <Text style={styles.questionAnswer}>{c.optionChosen(r.choice.key, r.choice.kind, r.choice.score)}</Text>
+            )}
             {showRationale && r.needsReview && <Text style={styles.needsReviewBadge}>{c.needsReview}</Text>}
             {showRationale && (
               <Text style={styles.rationale}>
-                {c.aiRationale(Math.round(r.score))}
-                {r.rationale}
+                {r.changedFrom !== null && r.changedFrom !== undefined
+                  ? c.reviewerScore(Math.round(r.score), Math.round(r.changedFrom)) + (r.reviewerNote || "")
+                  : c.aiRationale(Math.round(r.score)) + r.rationale}
               </Text>
             )}
           </View>

@@ -31,4 +31,11 @@ describe("PDF report wording", () => {
     const buf = await renderToBuffer(<CandidateReportDocument data={{ ...base, lang }} />);
     expect(buf.length).toBeGreaterThan(5000);
   }, 30_000);
+
+  it("leaves the test items out of the candidate copy", async () => {
+    const withItems = await renderToBuffer(<CandidateReportDocument data={{ ...base, lang: "en" }} />);
+    const candidate = await renderToBuffer(<CandidateReportDocument data={{ ...base, lang: "en", candidateCopy: true }} />);
+    expect(candidate.length).toBeGreaterThan(5000);
+    expect(candidate.length).toBeLessThan(withItems.length);
+  }, 30_000);
 });

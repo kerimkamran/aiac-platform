@@ -6,8 +6,8 @@ describe("friendlyProviderError", () => {
     vi.spyOn(console, "error").mockImplementation(() => {});
     const secret = "org-1234 key sk-live-abc";
     for (const [status, hint] of [
-      [401, "AI & data"],
-      [403, "AI & data"],
+      [401, "AI engines"],
+      [403, "AI engines"],
       [429, "try again"],
       [503, "Try again"],
       [400, "code 400"],

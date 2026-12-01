@@ -9,9 +9,17 @@ import { Callout } from "@/components/ui/Callout";
 import { getT } from "@/i18n/server";
 import { fillNodes } from "@/lib/fill-nodes";
 import { fillText } from "@/lib/dates";
+import { candidateReportReady } from "@/lib/result-release";
 
-export default async function CandidateResultDetailPage({ params }: { params: Promise<{ id: string }> }) {
+export default async function CandidateResultDetailPage({
+  params,
+  searchParams,
+}: {
+  params: Promise<{ id: string }>;
+  searchParams: Promise<{ pdf?: string }>;
+}) {
   const { id } = await params;
+  const { pdf } = await searchParams;
   const { t } = await getT();
   const w = t.candidate.detail;
   const bands = t.candidate.bands;
@@ -37,6 +45,9 @@ export default async function CandidateResultDetailPage({ params }: { params: Pr
   const items = ((scores || []) as unknown as { score: number; level: string; competencies: { name: string; category: string } | null }[])
     .filter((s) => s.competencies)
     .sort((a, b) => b.score - a.score);
+
+  // Same gate as /report/[id]/pdf: the button only appears when it works.
+  const reportReady = candidateReportReady(ca);
 
   const meta = ca.assessments as unknown as { title: string; description: string };
   const byCategory = ["Core", "Leadership", "Functional"]
@@ -64,14 +75,24 @@ export default async function CandidateResultDetailPage({ params }: { params: Pr
       </Link>
       <div className="flex flex-wrap items-start justify-between gap-4 mb-1">
         <PageHeader title={meta?.title || w.resultFallback} subtitle={w.subtitle} />
-        <a
-          href={`/report/${id}/pdf`}
-          className={buttonClass({ size: "md", className: "shrink-0" })}
-        >
-          <Icon name="download" className="w-4 h-4" />
-          {w.download}
-        </a>
+        {reportReady ? (
+          <a
+            href={`/report/${id}/pdf`}
+            className={buttonClass({ size: "md", className: "shrink-0" })}
+          >
+            <Icon name="download" className="w-4 h-4" />
+            {w.download}
+          </a>
+        ) : (
+          <p className="text-sm text-muted max-w-xs self-center">{w.pdfPending}</p>
+        )}
       </div>
+
+      {pdf === "failed" && reportReady ? (
+        <Callout tone="warning" className="mb-6">
+          {w.pdfFailed}
+        </Callout>
+      ) : null}
 
       <Callout tone="info" className="mb-6">
         {w.howNote}

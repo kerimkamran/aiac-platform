@@ -19,6 +19,7 @@ import {
   bulkPeopleAction,
 } from "./actions";
 import { buttonClass } from "@/components/ui/Button";
+import { startNewAttemptForm } from "@/app/staff/attempts/actions";
 import { orgToday } from "@/lib/deadline";
 import { Callout } from "@/components/ui/Callout";
 
@@ -71,6 +72,8 @@ export default async function PeoplePage({
   searchParams: Promise<{
     error?: string;
     added?: string;
+    warning?: string;
+    finished?: string;
     q?: string;
     role?: string;
     status?: string;
@@ -85,6 +88,8 @@ export default async function PeoplePage({
     status: statusFilter = "",
     edit,
     error: flashError,
+    warning: flashWarning,
+    finished: finishedParam = "",
     staff_page = "1",
     cand_page = "1",
   } = await searchParams;
@@ -146,6 +151,25 @@ export default async function PeoplePage({
   const candTotalPages = Math.max(1, Math.ceil(candTotal / PAGE_SIZE));
   const editingUser = (editingUserRow as unknown as ProfileRow | null) || undefined;
 
+  // Batch 34 (U7): tests that were already finished, so nothing was sent.
+  // Each gets a link to its result and "Start a new attempt".
+  const finishedIds = finishedParam
+    .split(",")
+    .filter((v) => /^[0-9a-f-]{36}$/i.test(v))
+    .slice(0, 20);
+  const { data: finishedData } = finishedIds.length
+    ? await supabase
+        .from("candidate_assessments")
+        .select("id, status, candidate:profiles!candidate_assessments_candidate_id_fkey(full_name), assessments(title)")
+        .in("id", finishedIds)
+    : { data: [] };
+  const finishedRows = (finishedData || []) as unknown as {
+    id: string;
+    status: string;
+    candidate: { full_name: string | null } | null;
+    assessments: { title: string } | null;
+  }[];
+
   const neverSignedIn = (p: ProfileRow) => p.status === "active" && !p.last_login_at;
 
   const qs = (overrides: Record<string, string>) => {
@@ -178,6 +202,47 @@ export default async function PeoplePage({
           {flashError}
         </Callout>
       ) : null}
+      {flashWarning ? (
+        <Callout tone="warning" role="status" className="mb-5">
+          {flashWarning}
+        </Callout>
+      ) : null}
+      {finishedRows.length > 0 && (
+        <Card className="p-0 mb-6 overflow-hidden">
+          <p className="px-5 pt-4 text-sm font-semibold text-foreground">Already finished: nothing was sent</p>
+          <ul className="divide-y divide-line">
+            {finishedRows.map((f) => (
+              <li key={f.id} className="px-5 py-3 flex flex-wrap items-center justify-between gap-3">
+                <div className="min-w-0 text-sm">
+                  <p className="font-semibold text-foreground">{f.candidate?.full_name || "Candidate"}</p>
+                  <p className="text-muted flex flex-wrap items-center gap-2">
+                    {f.assessments?.title} <StatusBadge status={f.status} />
+                    <Link href={`/staff/reports/candidates/${f.id}`} className="font-semibold text-accent-dark hover:underline">
+                      Open result
+                    </Link>
+                  </p>
+                </div>
+                <form action={startNewAttemptForm} className="flex flex-wrap items-end gap-2">
+                  <input type="hidden" name="attempt_id" value={f.id} />
+                  <input type="hidden" name="return_to" value="people" />
+                  <label className="text-xs text-muted">
+                    Deadline (optional)
+                    <input type="date" name="due_date" min={orgToday()} className="block mt-0.5 bg-surface border border-line-control rounded-md px-2 py-1 text-xs text-foreground" />
+                  </label>
+                  <ConfirmSubmitButton
+                    compact
+                    tone="brand"
+                    confirmMessage={`Start a new attempt for ${f.candidate?.full_name || "this person"}? The test is sent again; the earlier result stays in their history.`}
+                    className={buttonClass({ variant: "secondary", size: "sm" })}
+                  >
+                    Start a new attempt
+                  </ConfirmSubmitButton>
+                </form>
+              </li>
+            ))}
+          </ul>
+        </Card>
+      )}
 
       {editingUser && (
         <Card className="p-6 mb-8 border-brand/20">

@@ -3,6 +3,7 @@ import { loadAiPolicy } from "@/lib/ai-policy";
 import type { EngineKey } from "@/lib/ai-engine";
 import { PageHeader } from "@/components/ui";
 import { NewAssessmentForm, type CatalogCompetency, type CatalogEngine } from "./NewAssessmentForm";
+import type { FamilyLink, JobFamily } from "./types";
 
 export const maxDuration = 300;
 
@@ -14,12 +15,20 @@ export default async function NewAssessmentPage() {
   const { data: profile } = await supabase.from("profiles").select("role").eq("id", user?.id || "").maybeSingle();
   const role = profile?.role ?? "";
 
-  const [policy, { data: used }, { data: competencies }, { data: engines }] = await Promise.all([
+  const [policy, { data: used }, { data: competencies }, { data: engines }, { data: families }, { data: links }] = await Promise.all([
     loadAiPolicy(supabase),
     supabase.rpc("ai_runs_this_month"),
     supabase.from("competencies").select("id, code, name, category, description").order("category").order("name"),
     supabase.rpc("engine_policy_for_staff"),
+    // Job families group the Functional competencies (UAT U8). Both are
+    // empty until HR sets them up in Settings; the wizard then shows a plain
+    // alphabetical list with a search box.
+    supabase.from("job_families").select("id, name, sort_order").eq("active", true).order("sort_order").order("name"),
+    supabase.from("competency_job_families").select("competency_id, job_family_id"),
   ]);
+
+  const jobFamilies: JobFamily[] = (families || []).map((f) => ({ id: f.id, name: f.name, sortOrder: f.sort_order ?? 0 }));
+  const familyLinks: FamilyLink[] = (links || []).map((l) => ({ competencyId: l.competency_id, familyId: l.job_family_id }));
 
   const usedCount = typeof used === "number" ? used : 0;
   const roleAllowed = policy.allowedRoles.includes(role);
@@ -60,10 +69,12 @@ export default async function NewAssessmentPage() {
               : usedCount >= policy.monthlyQuota
                 ? "The monthly AI quota is used up. You can still create empty drafts."
                 : !catalogEngines.some((e) => e.enabled && e.configured)
-                  ? "No AI engine is set up yet. Ask an admin to add an API key in AI & data. You can still create empty drafts."
+                  ? "No AI engine is set up yet. Ask the Super Admin to add one in AI engines. You can still create empty drafts."
                   : null
         }
         quota={{ used: usedCount, total: policy.monthlyQuota }}
+        jobFamilies={jobFamilies}
+        familyLinks={familyLinks}
       />
     </div>
   );

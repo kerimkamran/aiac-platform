@@ -1,4 +1,5 @@
 import { extraMinutesFor } from "@/lib/extra-minutes";
+import { attemptNumbersFor } from "@/lib/attempt-numbers";
 import { createClient } from "@/lib/supabase/server";
 import Link from "next/link";
 import { Card, EmptyState, Icon, PageHeader, StatusBadge } from "@/components/ui";
@@ -35,6 +36,7 @@ export default async function CandidateAssessmentsPage() {
   // published, or one the candidate can't see) come back with a null join; skip them.
   const list = ((assessments || []) as unknown as Row[]).filter((a) => a.assessments !== null);
   const extra = await extraMinutesFor(supabase, list.map((a) => a.id));
+  const attemptNo = await attemptNumbersFor(supabase, list.map((a) => a.id));
   const now = nowMs();
   const todo = list.filter((a) => ["invited", "in_progress"].includes(a.status));
   const done = list.filter((a) => !["invited", "in_progress"].includes(a.status));
@@ -49,6 +51,9 @@ export default async function CandidateAssessmentsPage() {
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div className="min-w-0">
             <h3 className="text-lg font-semibold text-foreground">{a.assessments?.title}</h3>
+            {(attemptNo.get(a.id) ?? 1) > 1 && (
+              <p className="text-sm font-semibold text-muted mt-0.5">{fillText(w.attemptN, { n: attemptNo.get(a.id) ?? 1 })}</p>
+            )}
             {a.assessments?.description && <p className="text-sm text-muted mt-1 max-w-xl">{a.assessments.description}</p>}
           </div>
           <StatusBadge status={a.status} audience="candidate" labels={t.candidate.status} />

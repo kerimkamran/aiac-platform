@@ -26,6 +26,8 @@ export type CandidateExportRow = {
   lastLoginAt?: string | null;
   // Answers the scorer was not sure about and nobody has confirmed yet.
   flags?: number;
+  // Live integrity flags (camera off, screen left...), for a person to review.
+  integrityFlags?: number;
   // STF-B-12: who most recently decided, and when -- so two reviewers
   // deciding on the same candidate at once is visible here too, not only on
   // the report page.
@@ -33,6 +35,8 @@ export type CandidateExportRow = {
   decidedAt?: string | null;
   candidate: { full_name: string; email: string } | null;
   assessments: { title: string } | null;
+  // Batch 34: shown as "Attempt 2" when the person has taken this test before.
+  attemptNo?: number;
 };
 
 export function CandidateExportTable({
@@ -115,7 +119,16 @@ export function CandidateExportTable({
         </div>
       ),
     },
-    { key: "assessment", label: t.col.test, render: (r) => <span className="text-muted">{r.assessments?.title}</span> },
+    {
+      key: "assessment",
+      label: t.col.test,
+      render: (r) => (
+        <span className="text-muted">
+          {r.assessments?.title}
+          {(r.attemptNo ?? 1) > 1 && <span className="block text-xs font-semibold text-foreground">{t.attemptN.replace("{n}", String(r.attemptNo))}</span>}
+        </span>
+      ),
+    },
     {
       key: "status",
       label: t.col.status,
@@ -167,10 +180,20 @@ export function CandidateExportTable({
       key: "flags",
       label: t.col.flags,
       render: (r) =>
-        r.flags ? (
-          <span className="inline-flex items-center gap-1 text-sm font-semibold text-warning">
-            <Icon name="alertTriangle" className="w-4 h-4" />
-            {pluralText(lang, r.flags, t.toCheck)}
+        r.flags || r.integrityFlags ? (
+          <span className="flex flex-col items-start gap-1">
+            {r.flags ? (
+              <span className="inline-flex items-center gap-1 text-sm font-semibold text-warning">
+                <Icon name="alertTriangle" className="w-4 h-4" />
+                {pluralText(lang, r.flags, t.toCheck)}
+              </span>
+            ) : null}
+            {r.integrityFlags ? (
+              <span className="inline-flex items-center gap-1 rounded-full bg-warning-soft px-2 py-0.5 text-xs font-semibold text-warning ring-1 ring-inset ring-warning/40">
+                <Icon name="flag" className="w-3.5 h-3.5" />
+                {pluralText(lang, r.integrityFlags, t.integrityFlags)}
+              </span>
+            ) : null}
           </span>
         ) : (
           <span className="text-muted">—</span>

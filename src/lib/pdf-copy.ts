@@ -26,6 +26,7 @@ type PdfCopy = {
   peers: (pct: number, n: number, avg: number | null) => string;
   talentMatrix: (label: string) => string;
   integrity: (n: number) => string;
+  cameraIntegrity: (n: number) => string;
   competencyBreakdown: string;
   category: Record<string, string>;
   avg: string;
@@ -33,6 +34,10 @@ type PdfCopy = {
   noAnswer: string;
   needsReview: string;
   aiRationale: (score: number) => string;
+  // A reviewer changed the score: the machine rationale no longer applies.
+  reviewerScore: (score: number, from: number) => string;
+  // Graded answer key (Batch 36), staff copy only: e.g. "Option chosen: B (partial credit 60/100)".
+  optionChosen: (key: string, kind: "full" | "partial" | "none", score: number) => string;
   decisionLog: string;
   generated: (when: string) => string;
   page: (p: number, total: number) => string;
@@ -64,6 +69,7 @@ export const PDF_COPY: Record<PdfLang, PdfCopy> = {
       ` Scored higher than ${pct}% of the ${n} candidate(s) assessed for this role${avg !== null ? ` (peer average: ${avg})` : ""}.`,
     talentMatrix: (l) => ` Talent Matrix placement: ${l}.`,
     integrity: (n) => ` Integrity note: the candidate left the assessment tab ${n} time(s) during the session.`,
+    cameraIntegrity: (n) => ` The camera was turned off or covered ${n} time(s) during the session. Flags are for review, not automatic penalties.`,
     competencyBreakdown: "Competency Breakdown",
     category: { Core: "CORE", Leadership: "LEADERSHIP", Functional: "FUNCTIONAL" },
     avg: "avg",
@@ -71,6 +77,8 @@ export const PDF_COPY: Record<PdfLang, PdfCopy> = {
     noAnswer: "(no answer provided)",
     needsReview: "NEEDS REVIEW -- low-confidence score, confirm before relying on it",
     aiRationale: (s) => `AI rationale (${s}/100): `,
+    reviewerScore: (s, f) => `Reviewer score ${s}/100 (changed from ${f}). Reason: `,
+    optionChosen: (k, kind, s) => `Option chosen: ${k} (${kind === "full" ? "full credit" : kind === "partial" ? "partial credit" : "no credit"} ${s}/100)`,
     decisionLog: "Decision Log",
     generated: (w) => `Generated ${w}`,
     page: (p, t) => `Page ${p} of ${t}`,
@@ -104,6 +112,7 @@ export const PDF_COPY: Record<PdfLang, PdfCopy> = {
       ` Bu rol üçün qiymətləndirilən ${n} namizədin ${pct}%-indən yüksək nəticə${avg !== null ? ` (orta nəticə: ${avg})` : ""}.`,
     talentMatrix: (l) => ` İstedad matrisində yeri: ${l}.`,
     integrity: (n) => ` Dürüstlük qeydi: namizəd sessiya ərzində qiymətləndirmə səhifəsini ${n} dəfə tərk edib.`,
+    cameraIntegrity: (n) => ` Sessiya ərzində kamera ${n} dəfə söndürülüb və ya örtülüb. Qeydlər yoxlama üçündür, avtomatik cəza deyil.`,
     competencyBreakdown: "Kompetensiyalar üzrə nəticələr",
     category: { Core: "ƏSAS", Leadership: "LİDERLİK", Functional: "FUNKSİONAL" },
     avg: "orta",
@@ -111,6 +120,8 @@ export const PDF_COPY: Record<PdfLang, PdfCopy> = {
     noAnswer: "(cavab verilməyib)",
     needsReview: "YOXLAMA TƏLƏB OLUNUR -- bal etibarlı deyil, istifadə etməzdən əvvəl təsdiqləyin",
     aiRationale: (s) => `Süni intellektin əsaslandırması (${s}/100): `,
+    reviewerScore: (s, f) => `Yoxlayıcının balı ${s}/100 (${f}-dən dəyişdirilib). Səbəb: `,
+    optionChosen: (k, kind, s) => `Seçilmiş variant: ${k} (${kind === "full" ? "tam bal" : kind === "partial" ? "qismən bal" : "bal yoxdur"} ${s}/100)`,
     decisionLog: "Qərarlar tarixçəsi",
     generated: (w) => `Yaradılıb: ${w}`,
     page: (p, t) => `Səhifə ${p} / ${t}`,
@@ -144,6 +155,7 @@ export const PDF_COPY: Record<PdfLang, PdfCopy> = {
       ` Результат выше, чем у ${pct}% из ${n} кандидатов, оценённых на эту роль${avg !== null ? ` (средний балл: ${avg})` : ""}.`,
     talentMatrix: (l) => ` Позиция в матрице талантов: ${l}.`,
     integrity: (n) => ` Примечание: во время сессии кандидат покидал вкладку с оценкой ${n} раз(а).`,
+    cameraIntegrity: (n) => ` Во время сессии камера выключалась или была закрыта ${n} раз(а). Отметки предназначены для проверки, а не для автоматического наказания.`,
     competencyBreakdown: "Результаты по компетенциям",
     category: { Core: "БАЗОВЫЕ", Leadership: "ЛИДЕРСКИЕ", Functional: "ФУНКЦИОНАЛЬНЫЕ" },
     avg: "ср.",
@@ -151,6 +163,8 @@ export const PDF_COPY: Record<PdfLang, PdfCopy> = {
     noAnswer: "(ответ не дан)",
     needsReview: "ТРЕБУЕТ ПРОВЕРКИ -- низкая уверенность в балле, подтвердите перед использованием",
     aiRationale: (s) => `Обоснование ИИ (${s}/100): `,
+    reviewerScore: (s, f) => `Балл проверяющего ${s}/100 (изменён с ${f}). Причина: `,
+    optionChosen: (k, kind, s) => `Выбранный вариант: ${k} (${kind === "full" ? "полный балл" : kind === "partial" ? "частичный балл" : "без баллов"} ${s}/100)`,
     decisionLog: "Журнал решений",
     generated: (w) => `Создано: ${w}`,
     page: (p, t) => `Страница ${p} из ${t}`,

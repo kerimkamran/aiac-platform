@@ -1,14 +1,21 @@
 import { createClient } from "@/lib/supabase/server";
 import Link from "next/link";
 import { notFound } from "next/navigation";
-import { submitReview, deleteProctoringRecording, requestManagerSignoff, releaseFeedback, setExtraTime, setDeadline, reviewAnswer, tellCandidateReviewed } from "./actions";
+import { submitReview, deleteProctoringRecording, requestManagerSignoff, releaseFeedback, setExtraTime, setDeadline, reviewAnswer, getIntegrityEvents } from "./actions";
+import { canReleaseResult, isMailErrorCode, isReleaseOutcome, releaseOutcomeMessage } from "@/lib/result-release";
+import { attemptNumber, isFinishedStatus, isOpenStatus, nextAttemptNo, sortAttempts, type AttemptRow } from "@/lib/attempts";
+import { startNewAttemptForm } from "@/app/staff/attempts/actions";
+import { ToastFromParams, type ToastSpec } from "@/components/Toaster";
+import { IntegrityPanel } from "@/components/IntegrityPanel";
 import { ExtraTimeCard } from "@/components/ExtraTimeCard";
 import { Avatar, BenchmarkCard, Card, ExecutiveSummaryCard, Icon, ProgressBar, ScoreRing, ScoringDisclosure, StatusBadge, bandFor, categoryStyle } from "@/components/ui";
 import { checkNonsense } from "@/lib/nonsense";
+import { describeChoice } from "@/lib/answer-key";
 import { isUnreadByAi, readableRationale } from "@/lib/scoring";
+import { MIN_REASON_LENGTH, MAX_REASON_LENGTH, canChangeScore, isAutoScored, isScoreAdmin } from "@/lib/score-change";
 import { RadarChart } from "@/components/charts";
 import { PrintButton } from "@/components/print-button";
-import { buildExecutiveSummary, categoryRollups, computeBenchmark, potentialFromCompetencies, talentBoxFor } from "@/lib/reporting";
+import { benchmarkPeerScores, buildExecutiveSummary, categoryRollups, computeBenchmark, potentialFromCompetencies, talentBoxFor } from "@/lib/reporting";
 import { DECISION_OPTIONS, PURPOSE_META, normalizePurpose } from "@/lib/purpose";
 import { orgToday } from "@/lib/deadline";
 import { Callout } from "@/components/ui/Callout";
@@ -22,15 +29,21 @@ import { bandLabelFor } from "@/components/ui";
 
 const LOCALE = { en: "en-GB", az: "az-Latn-AZ", ru: "ru-RU" } as const;
 
+const TOAST_SPECS: ToastSpec[] = [
+  { param: "error", variant: "error" },
+  { param: "added", variant: "success" },
+  { param: "warning", variant: "warning" },
+];
+
 export default async function CandidateReviewPage({
   params,
   searchParams,
 }: {
   params: Promise<{ id: string }>;
-  searchParams: Promise<{ decided?: string; told?: string; conflictBy?: string; conflictAs?: string; conflictDecision?: string; conflictComment?: string }>;
+  searchParams: Promise<{ decided?: string; released?: string; mailCode?: string; noticeError?: string; conflictBy?: string; conflictAs?: string; conflictDecision?: string; conflictComment?: string }>;
 }) {
   const { id } = await params;
-  const { decided, told, conflictBy, conflictAs, conflictDecision, conflictComment } = await searchParams;
+  const { decided, released, mailCode, noticeError, conflictBy, conflictAs, conflictDecision, conflictComment } = await searchParams;
   // STF-B-12: stamped now, sent back unchanged by the decision form, so the
   // server action can tell whether someone else decided after this render.
   const loadedAtMs = nowMs();
@@ -47,7 +60,12 @@ export default async function CandidateReviewPage({
   const { data: viewerProfile } = viewer
     ? await supabase.from("profiles").select("role").eq("id", viewer.id).maybeSingle()
     : { data: null };
-  const viewerIsAdmin = !!viewerProfile && ["hr_admin", "system_admin"].includes(viewerProfile.role);
+  // Batch 32: hr_admin, org_admin and system_admin may change a
+  // multiple-choice score and delete recordings; other staff may not.
+  const viewerRole = (viewerProfile?.role as string | undefined) ?? null;
+  const viewerIsScoreAdmin = isScoreAdmin(viewerRole);
+  // Batch 33: hr_admin, org_admin and system_admin release results.
+  const viewerCanRelease = canReleaseResult(viewerRole);
 
   const { data: ca } = await supabase
     .from("candidate_assessments")
@@ -83,6 +101,8 @@ export default async function CandidateReviewPage({
     .from("candidate_assessments")
     .select("id, overall_score")
     .eq("assessment_id", ca.assessment_id)
+    // Other candidates only: the same person's other attempts are not peers.
+    .neq("candidate_id", ca.candidate_id)
     .not("overall_score", "is", null);
 
   // Role-profile bar: per-competency target levels set on this assessment's
@@ -107,7 +127,7 @@ export default async function CandidateReviewPage({
       .eq("candidate_assessment_id", id),
     supabase
       .from("candidate_responses")
-      .select("id, response_text, selected_option, score, ai_rationale, needs_review, questions(prompt, question_type, options, competencies(name))")
+      .select("id, response_text, selected_option, score, ai_rationale, needs_review, scored_with, questions(prompt, question_type, options, competencies(name))")
       .eq("candidate_assessment_id", id)
       // A stable order, so "Answer 3 of 8" and "next answer to check" agree
       // with reviewAnswer()'s own ordering.
@@ -127,6 +147,15 @@ export default async function CandidateReviewPage({
     .is("deleted_at", null)
     // Oldest first: an exam is recorded in consecutive parts (Part 1, 2, ...).
     .order("created_at", { ascending: true });
+
+  // Live integrity flags (Batch 31). Read on its own and tolerant of the
+  // table not existing yet (migration 0027): a failed read shows no events.
+  const { data: integrityRows } = await supabase
+    .from("integrity_events")
+    .select("id, kind, occurred_at, duration_ms, question_index")
+    .eq("candidate_assessment_id", id)
+    .order("occurred_at", { ascending: true })
+    .limit(300);
 
   const recordingsWithUrls = await Promise.all(
     (recordings || []).map(async (r) => {
@@ -181,7 +210,10 @@ export default async function CandidateReviewPage({
   const meetingBar = targeted.filter((l) => l.score >= (l.target as number));
   const byCategory = categoryRollups(competencyLines);
 
-  const peerScores = ((peerScoresRaw || []) as { id: string; overall_score: number }[]).map((p) => p.overall_score);
+  const peerScores = benchmarkPeerScores(
+    ca.overall_score,
+    ((peerScoresRaw || []) as { id: string; overall_score: number }[]).map((p) => p.overall_score)
+  );
   const benchmark = computeBenchmark(ca.overall_score, peerScores);
 
   // Design-execution-plan Phase 5 / T5.1: typed once here (was previously
@@ -195,10 +227,11 @@ export default async function CandidateReviewPage({
     score: number;
     ai_rationale: string;
     needs_review: boolean | null;
+    scored_with: string | null;
     questions: {
       prompt: string;
       question_type: string;
-      options: { key: string; text: string }[] | null;
+      options: { key: string; text: string; correct?: boolean; score?: number }[] | null;
       competencies: { name: string } | null;
     } | null;
   }[];
@@ -214,6 +247,28 @@ export default async function CandidateReviewPage({
   const reviewInfo = new Map(
     ((reviewRows || []) as unknown as { id: string; ai_score: number | null; reviewed_at: string | null; reviewer_note: string | null }[]).map((r) => [r.id, r])
   );
+  // Every score change, oldest first (migration 0028). Tolerant of the
+  // table not existing yet: a failed read shows no history.
+  const { data: changeRows } = await supabase
+    .from("response_score_changes")
+    .select("id, response_id, from_score, to_score, note, created_at, changer:profiles!response_score_changes_changed_by_fkey(full_name)")
+    .eq("candidate_assessment_id", id)
+    .order("created_at", { ascending: true });
+  type ChangeRow = {
+    id: string;
+    response_id: string;
+    from_score: number | null;
+    to_score: number;
+    note: string;
+    created_at: string;
+    changer: { full_name: string | null } | null;
+  };
+  const changesByResponse = new Map<string, ChangeRow[]>();
+  for (const c of (changeRows || []) as unknown as ChangeRow[]) {
+    const list = changesByResponse.get(c.response_id) ?? [];
+    list.push(c);
+    changesByResponse.set(c.response_id, list);
+  }
   // F5: answers are checked one by one, as steps.
   const checkedCount = responseRows.filter((r) => reviewInfo.get(r.id)?.reviewed_at).length;
   const nextToCheck = responseRows.find((r) => !reviewInfo.get(r.id)?.reviewed_at);
@@ -269,8 +324,37 @@ export default async function CandidateReviewPage({
     .limit(1);
   const nextWaiting = ((waiting || [])[0] ?? null) as unknown as { id: string; candidate: { full_name: string } | null } | null;
 
+  // Batch 34 (U7): every attempt this person has at this test. Read on its
+  // own and tolerant of migration 0029 not being run yet (no attempt_no).
+  let attemptRows: (AttemptRow & { submitted_at?: string | null })[] = [];
+  {
+    const withNo = await supabase
+      .from("candidate_assessments")
+      .select("id, status, attempt_no, invited_at, submitted_at")
+      .eq("assessment_id", ca.assessment_id)
+      .eq("candidate_id", ca.candidate_id);
+    if (!withNo.error) attemptRows = (withNo.data || []) as typeof attemptRows;
+    else {
+      const plain = await supabase
+        .from("candidate_assessments")
+        .select("id, status, invited_at, submitted_at")
+        .eq("assessment_id", ca.assessment_id)
+        .eq("candidate_id", ca.candidate_id);
+      attemptRows = (plain.data || []) as typeof attemptRows;
+    }
+  }
+  attemptRows = sortAttempts(attemptRows);
+  const thisAttempt = attemptRows.find((a) => a.id === id);
+  const thisAttemptNo = attemptNumber(thisAttempt);
+  const otherAttempts = attemptRows.filter((a) => a.id !== id);
+  const openOther = otherAttempts.find((a) => isOpenStatus(a.status)) ?? null;
+  const isLatestAttempt = attemptRows.length === 0 || attemptRows[0].id === id;
+  const canStartNewAttempt = isFinishedStatus(ca.status) && !openOther && isLatestAttempt && !isOwnAssessment;
+  const newAttemptNo = nextAttemptNo(attemptRows.length ? attemptRows : [{ attempt_no: thisAttemptNo }]);
+
   return (
     <div className="px-6 lg:px-10 py-8 max-w-[1280px] mx-auto print-page">
+      <ToastFromParams specs={TOAST_SPECS} />
       <Link
         href="/staff/reports/candidates"
         className="inline-flex items-center gap-1.5 text-sm text-muted hover:text-foreground mb-5 font-medium no-print"
@@ -290,8 +374,27 @@ export default async function CandidateReviewPage({
             <p className="text-sm text-muted">{candidate?.email}</p>
             <p className="text-xs text-muted mt-1.5 flex flex-wrap items-center gap-2">
               {assessment?.title}
+              {thisAttemptNo > 1 && <span className="font-semibold text-foreground">{fillText(t.attemptN, { n: thisAttemptNo })}</span>}
               <StatusBadge status={ca.status} labels={statusLabels} />
             </p>
+            {otherAttempts.length > 0 && (
+              <div className="text-xs text-muted mt-2 no-print">
+                <span className="font-semibold">{t.otherAttempts}:</span>{" "}
+                {otherAttempts.map((a, i) => (
+                  <span key={a.id}>
+                    {i > 0 && " · "}
+                    <Link href={`/staff/reports/candidates/${a.id}`} className="font-semibold text-accent-dark hover:underline">
+                      {fillText(t.attemptN, { n: attemptNumber(a) })}
+                    </Link>{" "}
+                    ({statusLabels[a.status as keyof typeof statusLabels] ?? a.status}
+                    {a.submitted_at ? `, ${new Date(a.submitted_at).toLocaleDateString(locale)}` : ""})
+                  </span>
+                ))}
+              </div>
+            )}
+            {openOther && isFinishedStatus(ca.status) && (
+              <p className="text-xs text-muted mt-1 no-print">{fillText(t.openAttemptExists, { n: attemptNumber(openOther) })}</p>
+            )}
           </div>
         </div>
         <div className="flex items-center gap-2 no-print">
@@ -305,6 +408,27 @@ export default async function CandidateReviewPage({
           <PrintButton label={t.print} />
         </div>
       </div>
+
+      {canStartNewAttempt && (
+        <details className="mb-6 no-print rounded-card border border-line bg-surface p-4 max-w-xl">
+          <summary className="cursor-pointer text-sm font-semibold text-accent-dark">{t.newAttempt}</summary>
+          <form action={startNewAttemptForm} className="mt-3 space-y-3">
+            <input type="hidden" name="attempt_id" value={id} />
+            <input type="hidden" name="return_to" value="report" />
+            <p className="text-sm text-foreground">{fillText(t.newAttemptBody, { name: candidate?.full_name ?? "", n: newAttemptNo })}</p>
+            <label className="block text-xs font-semibold text-muted max-w-xs">
+              {t.newAttemptDeadline}
+              <input
+                type="date"
+                name="due_date"
+                min={orgToday()}
+                className="block w-full mt-1 bg-surface border border-line-control rounded-md px-2.5 py-1.5 text-sm text-foreground"
+              />
+            </label>
+            <SubmitButton size="sm">{fillText(t.newAttemptConfirm, { n: newAttemptNo })}</SubmitButton>
+          </form>
+        </details>
+      )}
 
       {decided && decided in t.decidedWords ? (
         <Callout
@@ -320,14 +444,22 @@ export default async function CandidateReviewPage({
           ) : (
             <span>{t.nobodyWaiting}</span>
           )}
-          <form action={tellCandidateReviewed.bind(null, id)} className="mt-3 flex flex-wrap items-center gap-3">
-            <span className="text-sm font-semibold text-foreground">{t.tellQuestion}</span>
-            <button className={buttonClass({ size: "sm", variant: "secondary" })}>{t.tellYes}</button>
-            <span className="text-xs text-muted">{t.tellNote}</span>
-          </form>
+          <p className="mt-3 text-sm">
+            {viewerCanRelease ? (
+              <a href="#release" className="font-semibold underline">
+                {t.releaseAfterDecisionAdmin}
+              </a>
+            ) : (
+              t.releaseAfterDecisionStaff
+            )}
+          </p>
         </Callout>
       ) : null}
-      {told ? <Callout tone="good" title={t.told} className="mb-6 no-print" /> : null}
+      {isReleaseOutcome(released) ? (
+        <Callout tone={released === "sent" && !noticeError ? "good" : "warning"} role="status" className="mb-6 no-print">
+          {releaseOutcomeMessage(released, t, isMailErrorCode(mailCode) ? t.mailReasons[mailCode] : null, noticeError)}
+        </Callout>
+      ) : null}
 
       <a href="#decision" className="lg:hidden inline-flex items-center min-h-11 text-sm font-semibold underline mb-4 no-print">
         {t.goToDecision}
@@ -453,22 +585,56 @@ export default async function CandidateReviewPage({
                       <span className="font-semibold text-foreground" {...contentLangAttr}>
                         {r.selected_option}. {r.questions?.options?.find((o) => o.key === r.selected_option)?.text ?? "—"}
                       </span>
+                      {(() => {
+                        // Graded key (Batch 36): what the chosen option is worth.
+                        const choice = describeChoice(r.questions?.options, r.selected_option);
+                        if (!choice) return null;
+                        const credit = fillText(
+                          choice.kind === "full" ? t.creditFull : choice.kind === "partial" ? t.creditPartial : t.creditNone,
+                          { score: choice.score }
+                        );
+                        return <span className="block text-xs mt-1">{fillText(t.optionChosen, { key: choice.key, credit })}</span>;
+                      })()}
                     </p>
                   )}
                   <p className="text-xs text-muted leading-relaxed flex items-start gap-2">
                     <Icon name="wand" className="w-3.5 h-3.5 shrink-0 mt-0.5 text-accent-dark" />
                     {readableRationale(r.ai_rationale)}
                   </p>
+                  {r.scored_with && r.questions?.question_type !== "mcq" && (
+                    <p className="text-xs text-muted mt-1 ml-5">{fillText(t.scoredWith, { engine: r.scored_with })}</p>
+                  )}
+                  {(changesByResponse.get(r.id)?.length ?? 0) > 0 && (
+                    <div className="mt-3">
+                      <p className="text-xs font-semibold text-foreground mb-1">{t.changeHistory}</p>
+                      <ul className="space-y-1">
+                        {changesByResponse.get(r.id)!.map((c) => (
+                          <li key={c.id} className="text-xs text-muted leading-relaxed">
+                            {fillText(t.changeLine, {
+                              from: c.from_score ?? "—",
+                              to: c.to_score,
+                              name: c.changer?.full_name || t.reviewerFallback,
+                              date: new Date(c.created_at).toLocaleDateString(locale),
+                              note: c.note,
+                            })}
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  )}
                   {(() => {
                     const info = reviewInfo.get(r.id);
+                    const autoScored = isAutoScored(r.questions?.question_type);
+                    const mayChange = canChangeScore(viewerRole, r.questions?.question_type);
                     return (
                       <div className="mt-4 pt-4 border-t border-line-soft no-print">
                         {info?.reviewed_at && (
                           <p className="text-sm text-muted mb-3">
                             <span className="font-semibold text-foreground">{t.confirmed}</span>{" "}
                             {fillText(t.confirmedOn, { date: new Date(info.reviewed_at).toLocaleDateString(locale) })}
-                            {info.ai_score !== null && info.ai_score !== undefined ? ` · ${fillText(t.changedFrom, { from: info.ai_score, to: r.score })}` : ""}
-                            {info.reviewer_note ? ` — “${info.reviewer_note}”` : ""}
+                            {/* Changes made before 0028 have no history rows; show the last one here. */}
+                            {!changesByResponse.has(r.id) && info.ai_score !== null && info.ai_score !== undefined ? ` · ${fillText(t.changedFrom, { from: info.ai_score, to: r.score })}` : ""}
+                            {!changesByResponse.has(r.id) && info.reviewer_note ? ` — “${info.reviewer_note}”` : ""}
                           </p>
                         )}
                         {canDecide && ["scored", "reviewed"].includes(ca.status) && (
@@ -479,8 +645,12 @@ export default async function CandidateReviewPage({
                                 {t.agree}
                               </SubmitButton>
                             </form>
+                            {!mayChange ? (
+                              autoScored ? <p className="text-sm text-muted min-h-11 inline-flex items-center">{t.mcqLocked}</p> : null
+                            ) : (
                             <details className="min-w-0">
                               <summary className="cursor-pointer min-h-11 inline-flex items-center text-sm font-semibold text-accent">{t.changeScore}</summary>
+                              {autoScored && <p className="mt-2 text-xs text-muted">{t.mcqAdminNote}</p>}
                               <form action={reviewAnswer.bind(null, id, r.id)} className="mt-2 flex flex-wrap items-end gap-3">
                                 <input type="hidden" name="mode" value="change" />
                                 <label className="text-sm font-semibold text-foreground">
@@ -496,12 +666,12 @@ export default async function CandidateReviewPage({
                                   />
                                 </label>
                                 <label className="text-sm font-semibold text-foreground flex-1 min-w-[12rem]">
-                                  {t.why}
+                                  {fillText(t.reasonLabel, { n: MIN_REASON_LENGTH })}
                                   <input
                                     name="note"
                                     required
-                                    minLength={5}
-                                    maxLength={300}
+                                    minLength={MIN_REASON_LENGTH}
+                                    maxLength={MAX_REASON_LENGTH}
                                     className="mt-1 block w-full min-h-12 rounded-md border border-line-control bg-surface px-3 text-base font-normal"
                                   />
                                 </label>
@@ -510,6 +680,7 @@ export default async function CandidateReviewPage({
                                 </SubmitButton>
                               </form>
                             </details>
+                            )}
                           </div>
                         )}
                       </div>
@@ -520,6 +691,30 @@ export default async function CandidateReviewPage({
             })}
           </div>
         </Card>
+      )}
+
+      {/* Integrity flags: next to the recordings, live while the test runs. */}
+      {(ca.started_at || (integrityRows?.length ?? 0) > 0) && (
+        <IntegrityPanel
+          initialRows={integrityRows ?? []}
+          initialStatus={ca.status}
+          load={getIntegrityEvents.bind(null, id)}
+          locale={locale}
+          text={{
+            integrityTitle: t.integrityTitle,
+            integrityNote: t.integrityNote,
+            integrityNone: t.integrityNone,
+            integrityLive: t.integrityLive,
+            integrityKinds: t.integrityKinds,
+            integrityColTime: t.integrityColTime,
+            integrityColEvent: t.integrityColEvent,
+            integrityColDuration: t.integrityColDuration,
+            integrityColQuestion: t.integrityColQuestion,
+            integrityQuestion: t.integrityQuestion,
+            integrityMinSec: t.integrityMinSec,
+            integritySec: t.integritySec,
+          }}
+        />
       )}
 
       {/* Proctoring recordings */}
@@ -565,12 +760,14 @@ export default async function CandidateReviewPage({
                       </a>
                     </>
                   )}
-                  <form action={deleteProctoringRecording.bind(null, id, r.id, r.storage_path)}>
-                    <button className="inline-flex items-center gap-1.5 text-xs font-semibold text-critical hover:underline">
-                      <Icon name="trash" className="w-3.5 h-3.5" />
-                      {t.delete}
-                    </button>
-                  </form>
+                  {viewerIsScoreAdmin && (
+                    <form action={deleteProctoringRecording.bind(null, id, r.id)}>
+                      <button className="inline-flex items-center gap-1.5 text-xs font-semibold text-critical hover:underline">
+                        <Icon name="trash" className="w-3.5 h-3.5" />
+                        {t.delete}
+                      </button>
+                    </form>
+                  )}
                 </div>
               </div>
             ))}
@@ -919,26 +1116,24 @@ export default async function CandidateReviewPage({
         })()}
       </Card>
 
-      {viewerIsAdmin && ca.status === "reviewed" && (
-        <Card className="p-6 mt-5 no-print">
-          <div className="flex flex-wrap items-center justify-between gap-4">
-            <div>
-              <p className="text-sm font-bold text-foreground mb-1">{t.feedbackTitle}</p>
-              <p className="text-xs text-muted max-w-xl">
-                {ca.feedback_released_at
-                  ? fillText(t.feedbackReleased, { date: new Date(ca.feedback_released_at).toLocaleString(locale) })
-                  : t.feedbackNotReleased}
-              </p>
-            </div>
-            {!ca.feedback_released_at && (
-              <form action={releaseFeedback.bind(null, id)}>
-                <button className={buttonClass({ size: "md" })}>
-                  <Icon name="send" className="w-4 h-4" />
-                  {t.releaseFeedback}
-                </button>
-              </form>
-            )}
-          </div>
+      {ca.status === "reviewed" && (
+        <Card id="release" className="p-6 mt-5 no-print scroll-mt-6">
+          <p className="text-sm font-bold text-foreground mb-1">{t.feedbackTitle}</p>
+          <p className="text-xs text-muted mb-4">
+            {ca.feedback_released_at
+              ? fillText(t.feedbackReleased, { date: new Date(ca.feedback_released_at).toLocaleString(locale) })
+              : viewerCanRelease
+                ? t.feedbackNotReleased
+                : t.feedbackWaiting}
+          </p>
+          {viewerCanRelease && (
+            <form action={releaseFeedback.bind(null, id)}>
+              <SubmitButton size="md" variant={ca.feedback_released_at ? "secondary" : "primary"} pendingLabel={t.saving}>
+                <Icon name="send" className="w-4 h-4" />
+                {ca.feedback_released_at ? t.resendNotice : t.releaseFeedback}
+              </SubmitButton>
+            </form>
+          )}
         </Card>
       )}
       {nextWaiting && !decided && (

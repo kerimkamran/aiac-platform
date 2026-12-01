@@ -24,7 +24,7 @@ export default async function AssessmentPreviewPage({ params }: { params: Promis
 
   const { data: sections } = await supabase
     .from("assessment_sections")
-    .select("id, title, sequence, target_score, questions(id, question_type, prompt, options, sequence)")
+    .select("id, title, sequence, competency_id, target_score, questions(id, question_type, prompt, options, sequence)")
     .eq("assessment_id", id)
     .order("sequence");
 
@@ -33,6 +33,8 @@ export default async function AssessmentPreviewPage({ params }: { params: Promis
   const checks = publishChecks({
     sections: (sections || []).map((s) => ({
       target_score: s.target_score,
+      title: s.title,
+      competency_id: s.competency_id,
       questions: (s.questions || []) as unknown as CheckQuestion[],
     })),
   });

@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState, useTransition } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useTransition, type ReactNode } from "react";
 import Link from "next/link";
 import { buttonClass } from "@/components/ui/Button";
 import { Icon } from "@/components/ui";
@@ -10,6 +10,8 @@ import { LOW_TIME_SECONDS, formatClock } from "@/lib/exam-time";
 import { fillText, localeFor, pluralText } from "@/lib/dates";
 import type { Dict } from "@/i18n/en";
 import type { Lang } from "@/i18n";
+import { BLUR_CONFIRM_MS, LeaveTracker } from "@/lib/integrity";
+import { useIntegrityLog, type LogIntegrityAction } from "./use-integrity-log";
 
 export type RunnerSection = {
   id: string;
@@ -129,8 +131,18 @@ export function AssessmentRunner({
   contentLanguage,
   lang,
   text,
+  logIntegrityAction,
+  integrityBanner,
+  onQuestionIndexChange,
 }: {
   caId: string;
+  // Live integrity flags (Batch 31): sends each event to the server. Absent
+  // in tests; the screen still warns the candidate.
+  logIntegrityAction?: LogIntegrityAction;
+  // A warning from the camera wrapper, shown at the top of every view.
+  integrityBanner?: ReactNode;
+  // Lets the camera wrapper tag its events with the open question.
+  onQuestionIndexChange?: (index: number) => void;
   // The server's clock when the page was sent, so a wrong device clock cannot
   // change how much time is left (E-04).
   serverNowMs?: number;
@@ -221,12 +233,67 @@ export function AssessmentRunner({
   }, [draft, restored, caId, tabLocked]);
 
   /* Integrity deterrents: block copy/cut/context-menu/print and common
-     dev-tools / save shortcuts, and flag when the candidate leaves the tab.
+     dev-tools / save shortcuts, and flag when the candidate leaves the screen
+     (another tab or app, another window, full screen closed) or pastes into
+     an answer. Each flag goes to the server at once for the reviewer; the
+     test keeps running and nothing is penalised automatically.
      These are best-effort client-side deterrents. No website can fully
      prevent an OS-level screenshot, screen recording, or a second device.
      Paste, copy and cut stay available inside text fields so a candidate can
      edit their own answer and use dictation or assistive input. */
-  const [tabSwitches, setTabSwitches] = useState(0);
+  const [leftScreen, setLeftScreen] = useState(0);
+  const logIntegrity = useIntegrityLog(logIntegrityAction);
+  // The open question, read by the listeners below without re-binding them.
+  const idxRef = useRef(0);
+  useEffect(() => {
+    const tracker = new LeaveTracker();
+    let blurTimer: ReturnType<typeof setTimeout> | null = null;
+    let wasFullscreen = typeof document !== "undefined" && !!document.fullscreenElement;
+    const emit = (events: ReturnType<LeaveTracker["visible"]>) => {
+      // An older tab locked behind a newer one is not the exam screen any more.
+      if (tabLockedRef.current) return;
+      for (const e of events) {
+        if (e.phase === "start") setLeftScreen((n) => n + 1);
+        logIntegrity({ ...e, questionIndex: idxRef.current });
+      }
+    };
+    const onVisibility = () => emit(document.hidden ? tracker.hidden(Date.now()) : tracker.visible(Date.now()));
+    const onBlur = () => {
+      if (document.hidden) return;
+      emit(tracker.blur(Date.now()));
+      if (blurTimer) clearTimeout(blurTimer);
+      blurTimer = setTimeout(() => emit(tracker.confirmBlur(Date.now(), document.hidden)), BLUR_CONFIRM_MS);
+    };
+    const onFocus = () => {
+      if (blurTimer) clearTimeout(blurTimer);
+      blurTimer = null;
+      emit(tracker.focus(Date.now()));
+    };
+    const onFullscreen = () => {
+      const now = !!document.fullscreenElement;
+      if (wasFullscreen && !now) logIntegrity({ kind: "fullscreen_exit", questionIndex: idxRef.current });
+      wasFullscreen = now;
+    };
+    const onPaste = (e: ClipboardEvent) => {
+      const t = e.target;
+      if (!(t instanceof HTMLTextAreaElement || t instanceof HTMLInputElement)) return;
+      const chars = e.clipboardData?.getData("text")?.length ?? 0;
+      logIntegrity({ kind: "paste", questionIndex: idxRef.current, details: { chars } });
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("blur", onBlur);
+    window.addEventListener("focus", onFocus);
+    document.addEventListener("fullscreenchange", onFullscreen);
+    document.addEventListener("paste", onPaste);
+    return () => {
+      if (blurTimer) clearTimeout(blurTimer);
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("blur", onBlur);
+      window.removeEventListener("focus", onFocus);
+      document.removeEventListener("fullscreenchange", onFullscreen);
+      document.removeEventListener("paste", onPaste);
+    };
+  }, [logIntegrity]);
   useEffect(() => {
     const isTextField = (t: EventTarget | null) =>
       t instanceof HTMLTextAreaElement || (t instanceof HTMLInputElement && !["radio", "checkbox"].includes(t.type));
@@ -242,26 +309,21 @@ export function AssessmentRunner({
       if (mod && e.shiftKey && ["i", "j", "c"].includes(k)) e.preventDefault();
       if (e.key === "F12") e.preventDefault();
     };
-    const onVisibility = () => {
-      if (document.hidden) setTabSwitches((n) => n + 1);
-    };
     document.addEventListener("contextmenu", block);
     document.addEventListener("copy", block);
     document.addEventListener("cut", block);
     document.addEventListener("selectstart", block);
     document.addEventListener("keydown", onKeyDown);
-    document.addEventListener("visibilitychange", onVisibility);
     return () => {
       document.removeEventListener("contextmenu", block);
       document.removeEventListener("copy", block);
       document.removeEventListener("cut", block);
       document.removeEventListener("selectstart", block);
       document.removeEventListener("keydown", onKeyDown);
-      document.removeEventListener("visibilitychange", onVisibility);
     };
   }, []);
 
-  // Refs mirror the latest answers and tab-switch count so the one submit
+  // Refs mirror the latest answers so the one submit
   // function (manual slide or countdown expiry) reads current values without
   // being rebuilt on every keystroke.
   const answersRef = useRef(answers);
@@ -296,11 +358,9 @@ export function AssessmentRunner({
       document.removeEventListener("visibilitychange", onHide);
     };
   }, [answers, restored, saveDraftAction, tabLocked]);
-  const tabSwitchesRef = useRef(tabSwitches);
   useEffect(() => {
     answersRef.current = answers;
-    tabSwitchesRef.current = tabSwitches;
-  }, [answers, tabSwitches]);
+  }, [answers]);
 
   // `reason` travels in the form so the submitted page can show a calm
   // confirmation when the countdown forced the submit at zero.
@@ -316,7 +376,6 @@ export function AssessmentRunner({
       submittedRef.current = true;
       const fd = new FormData();
       for (const s of steps) fd.set(`q_${s.q.id}`, answersRef.current[s.q.id] || "");
-      fd.set("tab_switch_count", String(tabSwitchesRef.current));
       fd.set("submit_reason", reason);
       setSubmitError(null);
       // The draft stays on this device until the server confirms. The
@@ -380,6 +439,10 @@ export function AssessmentRunner({
   const answered = steps.filter((s) => (answers[s.q.id] || "").trim().length > 0).length;
   const flaggedCount = steps.filter((s) => flaggedSet.has(s.q.id)).length;
   const current = steps[idx];
+  useEffect(() => {
+    idxRef.current = idx;
+    onQuestionIndexChange?.(idx);
+  }, [idx, onQuestionIndexChange]);
   const set = useCallback(
     (qid: string, val: string) => {
       if (tabLocked) return;
@@ -495,6 +558,15 @@ export function AssessmentRunner({
       {tabLocked ? (
         <div role="alert" className="sticky top-0 z-40 border-b border-warning/40 bg-warning-soft px-4 py-3 text-sm font-medium text-warning">
           <span className="font-semibold">{text.openInOtherTabTitle}.</span> {text.openInOtherTab}
+        </div>
+      ) : null}
+
+      {integrityBanner}
+
+      {leftScreen > 0 ? (
+        <div role="status" className="flex items-center gap-2 border-b border-warning/40 bg-warning-soft px-4 py-2.5 text-sm font-medium text-warning">
+          <Icon name="eye" className="h-4 w-4 shrink-0" />
+          {text.leftScreen}
         </div>
       ) : null}
 
@@ -706,13 +778,6 @@ export function AssessmentRunner({
       ) : (
         /* ---------- One question at a time, at reading width ---------- */
         <main className="mx-auto max-w-[680px] px-5 pb-16 pt-8 sm:pt-12">
-          {tabSwitches > 0 && (
-            <div className="mb-6 flex items-center gap-2 rounded-xl border border-warning/40 bg-warning-soft px-4 py-2.5 text-sm font-medium text-warning">
-              <Icon name="eye" className="h-4 w-4 shrink-0" />
-              {pluralText(lang, tabSwitches, text.tabLeft)} {text.tabLogged}
-            </div>
-          )}
-
           <div key={current.q.id} className="anim-fade-in">
             <div className="mb-5 flex items-center justify-between gap-3">
               <p className="text-sm font-semibold tabular-nums text-muted">

@@ -8,6 +8,8 @@ import { getSessionProfile } from "@/lib/authz";
 import { buildCandidateAssessmentQuery } from "@/lib/candidate-filters";
 import { DataTablePagination } from "@/components/DataTable";
 import { getT } from "@/i18n/server";
+import { flagTotal } from "@/lib/integrity";
+import { attemptNumbersFor } from "@/lib/attempt-numbers";
 
 const TOAST_SPECS: ToastSpec[] = [
   { param: "error", variant: "error" },
@@ -100,16 +102,27 @@ export default async function StaffCandidatesPage({
   // attempt, so two reviewers deciding at once is visible here, not just on
   // the report page itself.
   const latestDecision = new Map<string, { by: string; at: string }>();
+  // Live integrity flags per attempt (Batch 31): camera off, screen left...
+  const integrityCount = new Map<string, number>();
+  // Batch 34: attempt numbers, read on their own so the list still works
+  // before migration 0029 has been run.
+  const attemptNoById = await attemptNumbersFor(supabase, list.map((r) => r.id));
   if (list.length > 0) {
     const ids = list.map((r) => r.id);
-    const [{ data: flagged }, { data: decisions }] = await Promise.all([
+    const [{ data: flagged }, { data: decisions }, { data: integrity }] = await Promise.all([
       supabase.from("candidate_responses").select("candidate_assessment_id").eq("needs_review", true).in("candidate_assessment_id", ids),
       supabase
         .from("candidate_reviews")
         .select("candidate_assessment_id, created_at, reviewer:profiles!candidate_reviews_reviewer_id_fkey(full_name)")
         .in("candidate_assessment_id", ids)
         .order("created_at", { ascending: false }),
+      supabase.from("integrity_event_counts").select("candidate_assessment_id, kind, n").in("candidate_assessment_id", ids),
     ]);
+    const byAttempt = new Map<string, { kind: string; n: number }[]>();
+    for (const c of (integrity || []) as { candidate_assessment_id: string; kind: string; n: number }[]) {
+      byAttempt.set(c.candidate_assessment_id, [...(byAttempt.get(c.candidate_assessment_id) ?? []), c]);
+    }
+    for (const [caId, kinds] of byAttempt) integrityCount.set(caId, flagTotal(kinds));
     for (const f of (flagged || []) as { candidate_assessment_id: string }[]) {
       flagCount.set(f.candidate_assessment_id, (flagCount.get(f.candidate_assessment_id) ?? 0) + 1);
     }
@@ -128,11 +141,13 @@ export default async function StaffCandidatesPage({
     due_at: r.due_at,
     submitted_at: r.submitted_at,
     flags: flagCount.get(r.id) ?? 0,
+    integrityFlags: integrityCount.get(r.id) ?? 0,
     decidedBy: latestDecision.get(r.id)?.by ?? null,
     decidedAt: latestDecision.get(r.id)?.at ?? null,
     candidate: r.candidate ? { full_name: r.candidate.full_name, email: r.candidate.email } : null,
     lastLoginAt: r.candidate?.last_login_at ?? null,
     assessments: r.assessments ? { title: r.assessments.title } : null,
+    attemptNo: attemptNoById.get(r.id) ?? 1,
   }));
 
   return (

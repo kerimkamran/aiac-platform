@@ -8,7 +8,7 @@ type ExcelCopy = {
   sheet: string;
   headers: Record<
     | "name" | "email" | "department" | "assessment" | "vacancy" | "status" | "overall" | "core" | "leadership"
-    | "functional" | "tabSwitches" | "invitedAt" | "submittedAt" | "decision" | "decidedBy" | "comment",
+    | "functional" | "tabSwitches" | "cameraOff" | "otherFlags" | "invitedAt" | "submittedAt" | "decision" | "decidedBy" | "comment",
     string
   >;
   status: Record<string, string>;
@@ -21,7 +21,7 @@ export const EXCEL_COPY: Record<PdfLang, ExcelCopy> = {
     headers: {
       name: "Full Name", email: "Email", department: "Department / Structure", assessment: "Assessment", vacancy: "Vacancy",
       status: "Status", overall: "Overall role fit", core: "Core Avg", leadership: "Leadership Avg", functional: "Functional Avg",
-      tabSwitches: "Tab Switches", invitedAt: "Invited At", submittedAt: "Submitted At", decision: "Latest Decision",
+      tabSwitches: "Tab Switches", cameraOff: "Camera Off/Covered", otherFlags: "Other Integrity Flags", invitedAt: "Invited At", submittedAt: "Submitted At", decision: "Latest Decision",
       decidedBy: "Decided By", comment: "Decision Comment",
     },
     status: { invited: "Invited", in_progress: "In progress", submitted: "Submitted", scored: "Awaiting review", reviewed: "Reviewed" },
@@ -35,7 +35,7 @@ export const EXCEL_COPY: Record<PdfLang, ExcelCopy> = {
     headers: {
       name: "Ad, soyad", email: "E-poçt", department: "Struktur bölmə", assessment: "Qiymətləndirmə", vacancy: "Vakansiya",
       status: "Status", overall: "Rola ümumi uyğunluq", core: "Əsas (orta)", leadership: "Liderlik (orta)", functional: "Funksional (orta)",
-      tabSwitches: "Səhifədən çıxma sayı", invitedAt: "Dəvət tarixi", submittedAt: "Təhvil tarixi", decision: "Son qərar",
+      tabSwitches: "Səhifədən çıxma sayı", cameraOff: "Kamera sönülü/örtülü", otherFlags: "Digər dürüstlük qeydləri", invitedAt: "Dəvət tarixi", submittedAt: "Təhvil tarixi", decision: "Son qərar",
       decidedBy: "Qərar verən", comment: "Qərara şərh",
     },
     status: { invited: "Dəvət olunub", in_progress: "Davam edir", submitted: "Təhvil verilib", scored: "Yoxlama gözləyir", reviewed: "Yoxlanılıb" },
@@ -49,7 +49,7 @@ export const EXCEL_COPY: Record<PdfLang, ExcelCopy> = {
     headers: {
       name: "ФИО", email: "Эл. почта", department: "Подразделение", assessment: "Оценка", vacancy: "Вакансия",
       status: "Статус", overall: "Общее соответствие роли", core: "Базовые (ср.)", leadership: "Лидерские (ср.)", functional: "Функциональные (ср.)",
-      tabSwitches: "Уходы со вкладки", invitedAt: "Дата приглашения", submittedAt: "Дата сдачи", decision: "Последнее решение",
+      tabSwitches: "Уходы со вкладки", cameraOff: "Камера выкл./закрыта", otherFlags: "Другие отметки", invitedAt: "Дата приглашения", submittedAt: "Дата сдачи", decision: "Последнее решение",
       decidedBy: "Кто решил", comment: "Комментарий к решению",
     },
     status: { invited: "Приглашён", in_progress: "В процессе", submitted: "Сдано", scored: "Ждёт проверки", reviewed: "Проверено" },

@@ -30,10 +30,10 @@ describe("the master prompt for cases and questions", () => {
 
 describe("option quality gate", () => {
   const good = [
-    { text: "Call the client first, agree the next update time, then brief your manager.", correct: true },
+    { text: "Call the client first, agree a next update time, then brief your manager.", correct: true },
     { text: "Wait for the engineering report before contacting anyone outside the team." },
-    { text: "Pass it to your manager and stop there until you hear back." },
-    { text: "Tell the client the problem is fixed to keep the call short." },
+    { text: "Pass it to your manager and stop there until you hear back from them later." },
+    { text: "Tell the client the problem is fixed so that the call stays short and calm." },
   ];
   it("passes a balanced set", () => {
     expect(mcqQualityProblem(good)).toBeNull();

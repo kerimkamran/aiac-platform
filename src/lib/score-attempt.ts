@@ -2,6 +2,12 @@ import "server-only";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { scoreTextResponse, type CompetencyContext, type ScoreResult, type ScoringEngine } from "@/lib/scoring";
 import { isLevelKey } from "@/lib/levels";
+import { mcqRationale } from "@/lib/score-change";
+import { pickScoringEngine } from "@/lib/engine-config";
+import { scoredWithLabel } from "@/lib/engine-rules";
+import { gradeMcq } from "@/lib/answer-key";
+import { isUnreadByAi } from "@/lib/scoring";
+import { insertScoredResponse } from "@/lib/response-insert";
 
 /**
  * Scores one submitted attempt. It runs on the server with the service-role
@@ -10,7 +16,9 @@ import { isLevelKey } from "@/lib/levels";
  * and only an attempt still in "submitted" can become "scored".
  *
  * Multiple-choice answers are graded here, from the stored options, so the
- * correct option never reaches the browser. Written answers go to the AI engine
+ * answer key never reaches the browser. Graded keys give each option its own
+ * score (partial credit); older rows without scores count the correct option
+ * 100 and the others 0 (src/lib/answer-key.ts). Written answers go to the AI engine
  * a few at a time, each with a time limit, and fall back to the plain
  * length-and-structure scorer if the engine is slow or down (E-07).
  */
@@ -25,7 +33,7 @@ type QuestionRow = {
   prompt: string;
   weight: number | null;
   competency_id: string | null;
-  options: { key: string; text?: string; correct?: boolean }[] | null;
+  options: { key: string; text?: string; correct?: boolean; score?: number }[] | null;
 };
 type SectionRow = { id: string; competency_id: string; sequence: number };
 
@@ -50,7 +58,7 @@ async function mapLimit<T, R>(items: T[], limit: number, fn: (item: T) => Promis
 
 export async function scoreAttempt(
   db: SupabaseClient,
-  input: { candidateAssessmentId: string; answers: Record<string, string>; tabSwitchCount?: number }
+  input: { candidateAssessmentId: string; answers: Record<string, string> }
 ): Promise<ScoreAttemptResult> {
   const caId = input.candidateAssessmentId;
 
@@ -64,14 +72,12 @@ export async function scoreAttempt(
 
   const meta = ca.assessments as unknown as { engine: string | null; target_level: string | null } | null;
   const targetLevel = isLevelKey(meta?.target_level) ? meta!.target_level : null;
-  const engine: ScoringEngine | null =
-    meta?.engine === "claude" || meta?.engine === "fugu" || meta?.engine === "kimi" ? meta.engine : null;
-
-  let apiKey: string | null = null;
-  if (engine) {
-    const { data } = await db.rpc("get_engine_api_key_for_scoring", { p_engine_key: engine });
-    apiKey = (data as string | null) || null;
-  }
+  // The engine the test was generated with, with its key. When it was
+  // removed, switched off or has no key, the current default engine scores
+  // instead; with neither, the heuristic fallback runs.
+  const choice = await pickScoringEngine(db, meta?.engine ?? null);
+  const engine: ScoringEngine | null = choice.loaded?.config ?? null;
+  const apiKey: string | null = choice.loaded?.apiKey ?? null;
 
   const [{ data: sectionRows }, existing] = await Promise.all([
     db.from("assessment_sections").select("id, competency_id, sequence").eq("assessment_id", ca.assessment_id).order("sequence"),
@@ -119,18 +125,18 @@ export async function scoreAttempt(
 
     if (q.question_type === "mcq") {
       const selected = answer || null;
-      const correct = (q.options || []).find((o) => o.correct === true)?.key ?? null;
-      const score = selected !== null && selected === correct ? 100 : 0;
-      const rationale =
-        score === 100
-          ? `Selected option ${selected}, matching the validated correct answer.`
-          : `Selected option ${selected ?? "(none)"}; validated correct answer is ${correct ?? "unknown"}.`;
-      const { error } = await db.from("candidate_responses").insert({
+      // The chosen option's own score (partial credit), or 100/0 on old rows.
+      const score = gradeMcq(q.options, selected);
+      // Never names the key or another option's score.
+      const rationale = mcqRationale(selected, score);
+      // Retries without scored_with if migration 0031 is not applied yet.
+      const { error } = await insertScoredResponse(db, {
         candidate_assessment_id: caId,
         question_id: q.id,
         selected_option: selected,
         score,
         ai_rationale: rationale,
+        scored_with: "answer_key",
       });
       if (!error || error.code === "23505") scores.set(q.id, score);
       return;
@@ -154,13 +160,21 @@ export async function scoreAttempt(
     } else {
       scored = first;
     }
-    const { error } = await db.from("candidate_responses").insert({
+    const scoredWith = !answer.trim()
+      ? "no answer"
+      : scoredWithLabel(
+          { engineLabel: engine ? engine.label : null, source: choice.source },
+          first === "timeout" || isUnreadByAi(scored.rationale),
+          meta?.engine ?? null
+        );
+    const { error } = await insertScoredResponse(db, {
       candidate_assessment_id: caId,
       question_id: q.id,
       response_text: answer,
       score: scored.score,
       ai_rationale: scored.rationale,
       needs_review: scored.needsReview,
+      scored_with: scoredWith,
     });
     if (!error || error.code === "23505") scores.set(q.id, scored.score);
   });
@@ -201,7 +215,8 @@ export async function scoreAttempt(
 
   const overallScore = overallWeight > 0 ? Math.round((overallWeighted / overallWeight) * 10) / 10 : 0;
   const update: Record<string, unknown> = { status: "scored", overall_score: overallScore };
-  if (typeof input.tabSwitchCount === "number") update.tab_switch_count = input.tabSwitchCount;
+  // tab_switch_count is not written here: the database keeps it from live
+  // integrity events (log_integrity_event, 0027), on every path.
   const { error: finishError } = await db
     .from("candidate_assessments")
     .update(update)

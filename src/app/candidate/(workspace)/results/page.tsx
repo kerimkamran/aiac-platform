@@ -1,4 +1,5 @@
 import { createClient } from "@/lib/supabase/server";
+import { attemptNumbersFor } from "@/lib/attempt-numbers";
 import Link from "next/link";
 import { Card, EmptyState, Icon, PageHeader, ScoreRing, bandLabelFor } from "@/components/ui";
 import { GrowthHub } from "./GrowthHub";
@@ -29,6 +30,8 @@ export default async function CandidateResultsPage() {
     submitted_at: string | null;
     assessments: { title: string; purpose: string | null } | null;
   }[];
+
+  const attemptNo = await attemptNumbersFor(supabase, list.map((r) => r.id));
 
   // Growth Hub: a competency-trend view across past reviewed promotion/
   // development assessments (UAT roadmap item — this list was previously
@@ -92,7 +95,10 @@ export default async function CandidateResultsPage() {
           const ready = r.status === "reviewed" && r.overall_score !== null;
           return (
             <Card key={r.id} className="p-6">
-              <p className="font-semibold text-foreground mb-1">{r.assessments?.title}</p>
+              <p className="font-semibold text-foreground mb-1">
+                {r.assessments?.title}
+                {(attemptNo.get(r.id) ?? 1) > 1 && <span className="text-muted font-medium"> · {fillText(w.attemptN, { n: attemptNo.get(r.id) ?? 1 })}</span>}
+              </p>
               <p className="text-xs text-muted mb-5">
                 {fillText(w.submitted, { date: r.submitted_at ? formatDateIn(lang, r.submitted_at) : "—" })}
               </p>

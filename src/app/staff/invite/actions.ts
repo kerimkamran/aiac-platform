@@ -3,13 +3,27 @@
 import { revalidatePath } from "next/cache";
 import { createClient } from "@/lib/supabase/server";
 import { getSessionProfile, STAFF_ROLES } from "@/lib/authz";
-import { assignAssessment, provisionAccount, sendInvite } from "@/lib/invite";
+import { assignAssessment, provisionAccount } from "@/lib/invite";
+import { describeAssignResult, type AssignOutcome, type AssignTone } from "@/lib/attempts";
 import { MAX_PEOPLE_PER_INVITE } from "@/lib/invite-paste";
 
 // One result per person, so the last screen can say exactly what happened to
-// each of them. "Sent" is only claimed when the email really went out.
-export type PersonOutcome = "invited" | "added" | "already" | "failed" | "email_failed";
-export type PersonResult = { email: string; name: string; outcome: PersonOutcome; message: string };
+// each of them. "Sent" is only claimed when an email really went out
+// (Batch 34, U7): a finished test is never re-sent silently, and a re-send is
+// reported as one.
+export type PersonResult = {
+  email: string;
+  name: string;
+  outcome: AssignOutcome;
+  tone: AssignTone;
+  label: string;
+  message: string;
+  /** The attempt this row is about (the finished one, for already_finished). */
+  attemptId: string | null;
+  canStartNewAttempt: boolean;
+  /** The account exists but no email went out: staff may copy the link instead. */
+  offerCopyLink: boolean;
+};
 export type InviteResult = { ok: true; results: PersonResult[]; testTitle: string } | { ok: false; error: string };
 
 export type InviteInput = {
@@ -56,35 +70,53 @@ export async function sendInvitations(input: InviteInput): Promise<InviteResult>
   }
 
   const results: PersonResult[] = [];
+  const failed = (p: { name: string; email: string }, message: string): PersonResult => ({
+    ...p,
+    outcome: "failed",
+    tone: "critical",
+    label: "Not sent",
+    message,
+    attemptId: null,
+    canStartNewAttempt: false,
+    offerCopyLink: false,
+  });
+
   for (const p of people) {
     const account = await provisionAccount(supabase, { email: p.email, fullName: p.name, role: "candidate" });
     if (!account.ok) {
-      results.push({ ...p, outcome: "failed", message: account.error });
+      results.push(failed(p, account.error));
       continue;
     }
 
+    let who = p.name;
     if (!account.created) {
       const { data: existing } = await supabase.from("profiles").select("full_name, role").eq("id", account.id).maybeSingle();
-      const who = (existing?.full_name as string) || p.name;
+      who = (existing?.full_name as string) || p.name;
       if (existing && existing.role !== "candidate") {
-        results.push({ ...p, outcome: "failed", message: `${who} already has a staff account with this email.` });
+        results.push(failed(p, `${who} already has a staff account with this email.`));
         continue;
       }
-      const added = await assignAssessment(supabase, { candidateId: account.id, assessmentId: test.id as string, dueAt, title: test.title as string });
-      if (typeof added === "object") results.push({ ...p, outcome: "failed", message: `${who} has an account, but the test couldn't be added: ${added.error}` });
-      else if (added === "already_assigned") results.push({ ...p, outcome: "already", message: `${who} already has this test. Nothing was changed.` });
-      else results.push({ ...p, outcome: "added", message: `${who} already has an account. The test was added and they were notified.` });
-      continue;
     }
 
-    const assigned = await assignAssessment(supabase, { candidateId: account.id, assessmentId: test.id as string, dueAt, title: test.title as string });
-    if (typeof assigned === "object") {
-      results.push({ ...p, outcome: "failed", message: `Account created, but the test couldn't be assigned: ${assigned.error}` });
-      continue;
-    }
-    const mailError = await sendInvite(p.email);
-    if (mailError) results.push({ ...p, outcome: "email_failed", message: `Account created and test assigned, but the email did not go out. ${mailError}` });
-    else results.push({ ...p, outcome: "invited", message: "Invitation email sent." });
+    // New accounts and people who never signed in also get a set-password link.
+    const r = await assignAssessment(supabase, {
+      candidateId: account.id,
+      assessmentId: test.id as string,
+      dueAt,
+      title: test.title as string,
+      setPasswordIfNeverSignedIn: true,
+    });
+    const said = describeAssignResult(r, who, { created: account.created });
+    results.push({
+      ...p,
+      outcome: r.outcome,
+      tone: said.tone,
+      label: said.label,
+      message: said.message,
+      attemptId: r.attemptId,
+      canStartNewAttempt: said.canStartNewAttempt,
+      offerCopyLink: r.outcome !== "failed" && r.outcome !== "already_finished" && r.setPassword === "failed",
+    });
   }
 
   revalidatePath("/staff/people");

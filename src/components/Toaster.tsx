@@ -4,13 +4,15 @@ import { createContext, useCallback, useContext, useEffect, useRef, useState, Su
 import { useRouter, usePathname, useSearchParams } from "next/navigation";
 import { Icon } from "@/components/ui";
 
-type ToastVariant = "success" | "error" | "info";
+type ToastVariant = "success" | "warning" | "error" | "info";
 type ToastItem = { id: number; variant: ToastVariant; message: string };
 
 const ToastContext = createContext<{ push: (variant: ToastVariant, message: string) => void } | null>(null);
 
 const VARIANT_META: Record<ToastVariant, { icon: string; ring: string; iconWrap: string }> = {
   success: { icon: "checkCircle", ring: "ring-accent/25", iconWrap: "bg-accent-soft text-accent-dark" },
+  // Amber: done, but not as asked (for example "already finished, nothing sent").
+  warning: { icon: "alertTriangle", ring: "ring-warning/30", iconWrap: "bg-warning-soft text-warning" },
   error: { icon: "alertTriangle", ring: "ring-critical/30", iconWrap: "bg-critical-soft text-critical" },
   info: { icon: "info", ring: "ring-line", iconWrap: "bg-surface text-accent-dark" },
 };
@@ -29,8 +31,8 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
     (variant: ToastVariant, message: string) => {
       const id = ++idRef.current;
       setToasts((t) => [...t.slice(-3), { id, variant, message }]);
-      // Errors stay until dismissed: they often carry guidance to act on.
-      if (variant !== "error") window.setTimeout(() => dismiss(id), DURATION_MS);
+      // Errors and warnings stay until dismissed: they often carry guidance to act on.
+      if (variant !== "error" && variant !== "warning") window.setTimeout(() => dismiss(id), DURATION_MS);
     },
     [dismiss]
   );
@@ -58,7 +60,7 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
               >
                 <Icon name="x" className="w-3.5 h-3.5" />
               </button>
-              {t.variant !== "error" && (
+              {t.variant !== "error" && t.variant !== "warning" && (
                 <div className="absolute bottom-0 left-0 h-0.5 w-full bg-line/60">
                   <div
                     className="h-full bg-brand/60 anim-toast-bar"
