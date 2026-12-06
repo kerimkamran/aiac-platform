@@ -14,7 +14,6 @@ import {
   regenerateQuestion,
   translateAssessmentText,
   questionTotalFor,
-  timeLimitFor,
   type AssessmentLength,
   type QuestionMix,
   type GenerationLanguage,
@@ -28,6 +27,7 @@ import { parseOptionForm, toStoredOptions, type KeyOption } from "@/lib/answer-k
 import { formatKeyProblem, resolveFormat, responseFormatOf, withFormatColumn, RESPONSE_FORMAT_LABELS, type ResponseFormat } from "@/lib/response-format";
 import { LEVELS, isLevelKey, includesLeadership, levelLabelFor, type LevelKey } from "@/lib/levels";
 import { isDifficulty, resolveDifficulty, type Difficulty } from "@/lib/difficulty";
+import { followsSuggestion, manualAfterSave, suggestedTimeMinutes, timedQuestionFromRow } from "@/lib/time-estimate";
 import {
   BUILDER_PAGE_MAX_DURATION_MS,
   criticEngineOrder,
@@ -62,26 +62,28 @@ export async function createAssessment(formData: FormData) {
 
   const title = String(formData.get("title") || "");
   const description = String(formData.get("description") || "");
-  const timeLimit = Number(formData.get("time_limit_minutes") || 60);
+  // Batch 40: left empty, the limit follows the suggested time from the
+  // questions; a typed limit is the person's and is never overwritten.
+  const typedLimit = String(formData.get("time_limit_minutes") ?? "").trim();
+  const typed = Number(typedLimit);
+  const setByHand = typedLimit !== "" && Number.isFinite(typed) && typed >= 1 && typed <= 480;
+  const timeLimit = setByHand ? typed : 60;
   const purpose = normalizePurpose(formData.get("purpose"));
   // Manual and blank assessments get the default AI engine too, so open
   // answers can be scored (plan v2, section 9, item 5).
   const policy = await loadAiPolicy(supabase);
 
-  const { data, error } = await supabase
-    .from("assessments")
-    .insert({
-      organization_id: org?.id,
-      title,
-      description,
-      time_limit_minutes: timeLimit,
-      created_by: user!.id,
-      status: "draft",
-      purpose,
-      engine: policy.defaultEngine,
-    })
-    .select("id")
-    .single();
+  const { data, error } = await insertAssessmentRow(supabase, {
+    organization_id: org?.id,
+    title,
+    description,
+    time_limit_minutes: timeLimit,
+    time_limit_manual: setByHand,
+    created_by: user!.id,
+    status: "draft",
+    purpose,
+    engine: policy.defaultEngine,
+  });
 
   if (error || !data) redirect("/staff/builder?error=" + encodeURIComponent(error?.message || "Failed"));
   redirect(`/staff/builder/${data.id}`);
@@ -94,6 +96,43 @@ const LOCKED_MESSAGE = "Candidates have started this assessment, so its question
 async function isLockedForEditing(supabase: Awaited<ReturnType<typeof createClient>>, assessmentId: string): Promise<boolean> {
   const { data } = await supabase.rpc("assessment_is_locked", { p_assessment_id: assessmentId });
   return data === true;
+}
+
+type Db = Awaited<ReturnType<typeof createClient>>;
+
+// Inserts an assessment row. time_limit_manual comes from 0035; before that
+// migration the row is saved without it (and the limit is then never
+// changed automatically, see followsSuggestion).
+async function insertAssessmentRow(supabase: Db, values: Record<string, unknown>) {
+  const first = await supabase.from("assessments").insert(values).select("id").single();
+  if (!first.error || !/time_limit_manual/i.test(first.error.message) || !("time_limit_manual" in values)) return first;
+  const rest = { ...values };
+  delete rest.time_limit_manual;
+  return supabase.from("assessments").insert(rest).select("id").single();
+}
+
+// Batch 40: the suggested time for a test, from its current questions.
+async function loadSuggestedTime(supabase: Db, assessmentId: string) {
+  const [{ data: assessment }, { data: sections }] = await Promise.all([
+    supabase.from("assessments").select("*").eq("id", assessmentId).maybeSingle(),
+    supabase.from("assessment_sections").select("questions(*)").eq("assessment_id", assessmentId),
+  ]);
+  const level = isLevelKey(assessment?.target_level) ? (assessment!.target_level as LevelKey) : null;
+  const questions = (sections || []).flatMap((s) => ((s.questions || []) as Parameters<typeof timedQuestionFromRow>[0][]).map(timedQuestionFromRow));
+  return { assessment: assessment as Record<string, unknown> | null, suggestion: suggestedTimeMinutes(questions, level) };
+}
+
+// After questions change, a draft whose limit nobody set by hand takes the
+// new suggested time. Never fails the edit that called it.
+async function syncSuggestedTime(supabase: Db, assessmentId: string) {
+  try {
+    const { assessment, suggestion } = await loadSuggestedTime(supabase, assessmentId);
+    if (!assessment || !followsSuggestion(assessment) || assessment.time_limit_minutes === suggestion) return;
+    if (await isLockedForEditing(supabase, assessmentId)) return;
+    await supabase.from("assessments").update({ time_limit_minutes: suggestion }).eq("id", assessmentId);
+  } catch {
+    // The suggestion is a convenience; the reviewer can still set the limit.
+  }
 }
 
 export async function addSection(assessmentId: string, formData: FormData) {
@@ -174,6 +213,7 @@ export async function addQuestion(sectionId: string, assessmentId: string, formD
   });
   if (error) fail(error.message);
 
+  await syncSuggestedTime(supabase, assessmentId);
   revalidatePath(back);
 }
 
@@ -493,8 +533,9 @@ async function insertGeneratedAssessment(
 ) {
   const { data: org } = await supabase.from("organizations").select("id").limit(1).single();
 
-  // About 4 minutes per multiple-choice item and 8 per open item.
-  const timeLimitMinutes = timeLimitFor(params.generated.sections.flatMap((s) => s.questions));
+  // Reading time plus thinking time per answer format (Batch 40). The draft
+  // follows this suggestion until a reviewer sets the limit by hand.
+  const timeLimitMinutes = suggestedTimeMinutes(params.generated.sections.flatMap((s) => s.questions), params.level);
   const passMark = LEVELS[params.level].passMark;
 
   const { data: assessment, error } = await supabase
@@ -876,7 +917,7 @@ export async function updateAssessmentMeta(assessmentId: string, formData: FormD
   }
 
   // Candidates who started under one limit must not see it change mid-attempt.
-  const { data: before } = await supabase.from("assessments").select("time_limit_minutes").eq("id", assessmentId).maybeSingle();
+  const { assessment: before, suggestion } = await loadSuggestedTime(supabase, assessmentId);
   if (before && before.time_limit_minutes !== timeLimit && (await isLockedForEditing(supabase, assessmentId))) {
     redirect(
       `/staff/builder/${assessmentId}?error=` +
@@ -884,15 +925,37 @@ export async function updateAssessmentMeta(assessmentId: string, formData: FormD
     );
   }
 
-  const { error } = await supabase
-    .from("assessments")
-    .update({ title, description, time_limit_minutes: timeLimit })
-    .eq("id", assessmentId);
+  const values: Record<string, unknown> = { title, description, time_limit_minutes: timeLimit };
+  // Batch 40: a typed limit other than the suggestion is set by hand and is
+  // never overwritten; typing the suggestion keeps it following the content.
+  if (before && typeof before.time_limit_manual === "boolean") {
+    values.time_limit_manual = manualAfterSave(Number(before.time_limit_minutes), timeLimit, suggestion, before.time_limit_manual);
+  }
+  const { error } = await supabase.from("assessments").update(values).eq("id", assessmentId);
 
   if (error) redirect(`/staff/builder/${assessmentId}?error=` + encodeURIComponent(error.message));
 
   revalidatePath(`/staff/builder/${assessmentId}`);
   revalidatePath("/staff/builder");
+}
+
+// Sets the time limit to the suggested time and lets it follow the content again.
+export async function applySuggestedTime(assessmentId: string) {
+  await requireStaff();
+  const supabase = await createClient();
+  const back = `/staff/builder/${assessmentId}`;
+  const { assessment, suggestion } = await loadSuggestedTime(supabase, assessmentId);
+  if (!assessment) redirect(`${back}?error=` + encodeURIComponent("Assessment not found."));
+  if (assessment.time_limit_minutes !== suggestion && (await isLockedForEditing(supabase, assessmentId))) {
+    redirect(`${back}?error=` + encodeURIComponent("Candidates have started this test, so its time limit can't change. Make a copy to use a different limit."));
+  }
+  const values: Record<string, unknown> = { time_limit_minutes: suggestion };
+  if (typeof assessment.time_limit_manual === "boolean") values.time_limit_manual = false;
+  const { error } = await supabase.from("assessments").update(values).eq("id", assessmentId);
+  if (error) redirect(`${back}?error=` + encodeURIComponent(error.message));
+  revalidatePath(back);
+  revalidatePath("/staff/builder");
+  redirect(`${back}?added=` + encodeURIComponent(`Time limit set to the suggested ${suggestion} minutes.`));
 }
 
 export async function deleteSection(sectionId: string, assessmentId: string) {
@@ -904,6 +967,7 @@ export async function deleteSection(sectionId: string, assessmentId: string) {
   const { error } = await supabase.from("assessment_sections").delete().eq("id", sectionId);
   if (error) redirect(`/staff/builder/${assessmentId}?error=` + encodeURIComponent(error.message));
   await resequence("assessment_sections", "assessment_id", assessmentId);
+  await syncSuggestedTime(supabase, assessmentId);
   revalidatePath(`/staff/builder/${assessmentId}`);
 }
 
@@ -916,6 +980,7 @@ export async function deleteQuestion(questionId: string, sectionId: string, asse
   const { error } = await supabase.from("questions").delete().eq("id", questionId);
   if (error) redirect(`/staff/builder/${assessmentId}?error=` + encodeURIComponent(error.message));
   await resequence("questions", "section_id", sectionId);
+  await syncSuggestedTime(supabase, assessmentId);
   revalidatePath(`/staff/builder/${assessmentId}`);
 }
 
@@ -1045,13 +1110,13 @@ export async function duplicateAssessment(assessmentId: string) {
 
   if (!source) redirect("/staff/builder?error=" + encodeURIComponent("Assessment not found."));
 
-  const { data: created, error } = await supabase
-    .from("assessments")
-    .insert({
+  const { data: created, error } = await insertAssessmentRow(supabase, {
       organization_id: source.organization_id,
       title: `${source.title} (copy)`,
       description: source.description,
       time_limit_minutes: source.time_limit_minutes,
+      // A limit set by hand stays set by hand on the copy (Batch 40).
+      ...(typeof source.time_limit_manual === "boolean" ? { time_limit_manual: source.time_limit_manual } : {}),
       created_by: user!.id,
       status: "draft",
       purpose: source.purpose,
@@ -1065,9 +1130,7 @@ export async function duplicateAssessment(assessmentId: string) {
       vacancy_title: source.vacancy_title,
       generated_by: source.generated_by,
       generated_at: source.generated_at,
-    })
-    .select("id")
-    .single();
+    });
 
   if (error || !created) redirect("/staff/builder?error=" + encodeURIComponent(error?.message || "Couldn't duplicate."));
 
@@ -1131,6 +1194,7 @@ export async function duplicateAssessment(assessmentId: string) {
     if (pErr) return abandonCopy(pErr.message);
   }
 
+  await syncSuggestedTime(supabase, created.id as string);
   revalidatePath("/staff/builder");
   redirect(`/staff/builder/${created.id}`);
 }
@@ -1220,6 +1284,7 @@ export async function updateQuestion(questionId: string, assessmentId: string, f
   );
   if (error) fail(error.message);
 
+  await syncSuggestedTime(supabase, assessmentId);
   revalidatePath(back);
   redirect(`${back}?added=` + encodeURIComponent("Question saved. Check the answer key before publishing."));
 }
@@ -1341,6 +1406,7 @@ export async function regenerateOneQuestion(questionId: string, assessmentId: st
     fail(message);
   }
 
+  await syncSuggestedTime(supabase, assessmentId);
   revalidatePath(back);
   if (guessedCue !== null) {
     redirect(
@@ -1442,13 +1508,15 @@ export async function createTranslatedVersion(assessmentId: string, formData: Fo
 
   const { data: org } = await supabase.from("organizations").select("id").limit(1).single();
   const suffix = language === "az" ? "AZ" : "RU";
-  const { data: created, error: createError } = await supabase
-    .from("assessments")
-    .insert({
+  const { data: created, error: createError } = await insertAssessmentRow(supabase, {
       organization_id: org?.id,
       title: `${src!.title} (${suffix})`,
       description: src!.description,
       time_limit_minutes: src!.time_limit_minutes,
+      // Batch 40: a limit set by hand stays; otherwise it follows the translated text.
+      ...(typeof (src as { time_limit_manual?: unknown }).time_limit_manual === "boolean"
+        ? { time_limit_manual: (src as { time_limit_manual: boolean }).time_limit_manual }
+        : {}),
       created_by: profile.id,
       status: "draft",
       purpose: src!.purpose,
@@ -1460,9 +1528,7 @@ export async function createTranslatedVersion(assessmentId: string, formData: Fo
       vacancy_title: src!.vacancy_title,
       target_level: src!.target_level,
       difficulty: isDifficulty(src!.difficulty) ? src!.difficulty : null,
-    })
-    .select("id")
-    .single();
+    });
   if (createError || !created) {
     await finishGenerationRun(supabase, runId, { error: createError?.message || "Couldn't create the translated copy." });
     fail(createError?.message || "Couldn't create the translated copy.");
@@ -1528,6 +1594,7 @@ export async function createTranslatedVersion(assessmentId: string, formData: Fo
     await supabase.from("proctoring_settings").upsert({ ...rest, assessment_id: created.id }, { onConflict: "assessment_id" });
   }
 
+  await syncSuggestedTime(supabase, created.id as string);
   await finishGenerationRun(supabase, runId, { assessmentId: created.id, usage: { ...translated.usage } });
   revalidatePath("/staff/builder");
   redirect(`/staff/builder/${created.id}?added=` + encodeURIComponent(`${suffix} version created. Review every question before publishing.`));

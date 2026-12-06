@@ -226,14 +226,17 @@ export default async function BuilderListPage({
                   className="w-full bg-surface border border-line-control rounded-xl px-3.5 py-2.5 text-sm placeholder:text-muted focus:outline-none focus:ring-2 focus:ring-accent"
                 />
                 <div>
-                  <label className="text-xs font-semibold text-muted block mb-1.5">Time limit (minutes)</label>
+                  <label className="text-xs font-semibold text-muted block mb-1.5" htmlFor="blank_time_limit">Time limit (minutes, optional)</label>
                   <input
+                    id="blank_time_limit"
                     name="time_limit_minutes"
                     type="number"
                     min={5}
-                    defaultValue={60}
-                    className="w-full bg-surface border border-line-control rounded-xl px-3.5 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-accent"
+                    max={480}
+                    placeholder="Suggested from the questions"
+                    className="w-full bg-surface border border-line-control rounded-xl px-3.5 py-2.5 text-sm placeholder:text-muted focus:outline-none focus:ring-2 focus:ring-accent"
                   />
+                  <p className="text-xs text-muted mt-1.5">Leave it empty and the limit follows the questions you add. You can change it later.</p>
                 </div>
                 <button className="w-full border border-line rounded-xl py-2.5 text-sm font-semibold hover:border-accent">Create blank draft</button>
                 <p className="text-xs text-muted">Drafts stay private until you publish. You&apos;ll add sections and questions by hand.</p>

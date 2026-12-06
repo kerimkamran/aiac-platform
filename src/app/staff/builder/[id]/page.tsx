@@ -19,6 +19,7 @@ import {
   duplicateAssessment,
   setAssessmentArchived,
   requestPublishReview,
+  applySuggestedTime,
 } from "../actions";
 import { PublishChecklist } from "./PublishChecklist";
 import { publishChecks as publishChecksFor, type CheckQuestion, type PublishCheck } from "@/lib/publish-checks";
@@ -36,6 +37,7 @@ import { RESPONSE_FORMAT_LABELS, responseFormatOf } from "@/lib/response-format"
 import type { KeyOption } from "@/lib/answer-key";
 import { criticResultOf, flaggedCount } from "@/lib/critic";
 import { CriticBadge } from "./CriticBadge";
+import { suggestedTimeMinutes, timedQuestionFromRow } from "@/lib/time-estimate";
 
 const TOAST_SPECS: ToastSpec[] = [
   { param: "error", variant: "error" },
@@ -148,6 +150,15 @@ export default async function BuilderDetailPage({
     })),
   });
   const flagged = flaggedCount((sections || []).flatMap((s) => (s.questions || []) as { quality?: unknown }[]));
+  // Batch 40: the suggested time from the current questions. A draft whose
+  // limit nobody set by hand already follows it; otherwise it is shown next
+  // to the limit for the reviewer to take or leave.
+  const suggestedMinutes = suggestedTimeMinutes(
+    (sections || []).flatMap((s) => ((s.questions || []) as Parameters<typeof timedQuestionFromRow>[0][]).map(timedQuestionFromRow)),
+    briefLevel
+  );
+  const timeLimitMinutes = Number(assessment.time_limit_minutes);
+  const limitSetByHand = (assessment as { time_limit_manual?: unknown }).time_limit_manual !== false;
   const sourceLanguage = brief.content_language === "az" || brief.content_language === "ru" ? brief.content_language : "en";
   const translationTargets = (["az", "ru"] as const).filter((l) => l !== sourceLanguage);
   const addSectionWithId = addSection.bind(null, id);
@@ -190,6 +201,15 @@ export default async function BuilderDetailPage({
             <SubmitButton pendingLabel="Restoring…">Restore this test</SubmitButton>
           </form>
         )}
+        {assessment.status !== "draft" && (
+          <Link
+            href={`/staff/builder/${id}/stats`}
+            className="inline-flex items-center gap-2 border border-line text-sm font-semibold px-4 py-2.5 rounded-xl text-foreground hover:border-accent hover:text-accent-dark transition-colors"
+          >
+            <Icon name="chart" className="w-4 h-4" />
+            Item statistics
+          </Link>
+        )}
         {assessment.status === "published" && (
           <Link href={`/staff/invite?test=${id}`} className={buttonClass({ size: "md" })}>
             Invite candidates to this test
@@ -212,6 +232,9 @@ export default async function BuilderDetailPage({
         <summary className="cursor-pointer text-sm text-muted hover:text-foreground font-semibold inline-flex items-center gap-1.5 list-none">
           <Icon name="grid" className="w-4 h-4" />
           Edit title, description &amp; time limit
+          <span className="font-normal">
+            · {timeLimitMinutes} min{questionCount > 0 && suggestedMinutes !== timeLimitMinutes ? ` (suggested ${suggestedMinutes})` : ""}
+          </span>
         </summary>
         <Card className="p-5 mt-3">
           <form action={updateMetaWithId} className="space-y-3">
@@ -236,11 +259,27 @@ export default async function BuilderDetailPage({
                 defaultValue={assessment.time_limit_minutes}
                 className="w-32 bg-background border border-line-control rounded-xl px-3.5 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-accent"
               />
+              <p className="text-xs text-muted">
+                Suggested time: <span className="font-semibold text-foreground">{suggestedMinutes} min</span>
+              </p>
               <button className={buttonClass({ size: "sm", className: "ml-auto" })}>
                 Save changes
               </button>
             </div>
+            <p className="text-xs text-muted">
+              The suggestion is reading time (about 200 words a minute) plus thinking time for each answer format, rounded up to the next 5 minutes.{" "}
+              {assessment.status !== "draft"
+                ? "This test keeps its time limit unless you change it."
+                : limitSetByHand
+                  ? "The time limit was set by hand, so it stays as it is when questions change."
+                  : "This draft follows it while questions change. Type another limit to set your own."}
+            </p>
           </form>
+          {suggestedMinutes !== timeLimitMinutes && !locked && assessment.status !== "archived" && (
+            <form action={applySuggestedTime.bind(null, id)} className="mt-3">
+              <SubmitButton variant="secondary" pendingLabel="Saving…">{`Use the suggested ${suggestedMinutes} min`}</SubmitButton>
+            </form>
+          )}
         </Card>
       </details>
 

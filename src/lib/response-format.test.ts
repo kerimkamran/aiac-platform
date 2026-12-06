@@ -22,7 +22,7 @@ import {
 } from "./response-format";
 import { gradeMcq } from "./answer-key";
 import { publishChecks } from "./publish-checks";
-import { formatRules, systemInstructions, timeLimitFor, validateGenerated, type GenerationOptions } from "./generation";
+import { formatRules, systemInstructions, validateGenerated, type GenerationOptions } from "./generation";
 
 // A graded key: B best (100), C runner-up (60), D weak (20), A worst (0).
 const graded = [
@@ -275,10 +275,5 @@ describe("generation with formats", () => {
     expect(rate).toContain(formatRules("rate_all"));
     expect(rate).toContain("counterproductive");
     expect(systemInstructions(3, { ...options, answerFormat: "best_worst" })).toContain(formatRules("best_worst"));
-  });
-
-  it("gives a rate-every-option item a minute more", () => {
-    expect(timeLimitFor([{ type: "mcq" }, { type: "mcq" }, { type: "mcq" }, { type: "mcq" }, { type: "mcq" }])).toBe(20);
-    expect(timeLimitFor([{ type: "mcq", format: "rate_all" }, { type: "mcq", format: "best_worst" }, { type: "text" }, { type: "text" }])).toBe(25);
   });
 });

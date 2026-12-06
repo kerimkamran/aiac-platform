@@ -14,7 +14,6 @@ import {
   retryTimeoutMs,
   runChunkedGeneration,
   shapeGenerated,
-  timeLimitFor,
   type CompetencyForPrompt,
   type GeneratedQuestion,
 } from "./generation";
@@ -68,16 +67,6 @@ describe("test length", () => {
     expect(questionsPerCompetencyFor(36, 12)).toBe(3);
     expect(questionsPerCompetencyFor(14, 4)).toBe(4);
     expect(questionsPerCompetencyFor(10, 10)).toBe(3);
-  });
-});
-
-describe("time limit", () => {
-  it("gives 4 minutes per multiple-choice and 8 per open item", () => {
-    expect(timeLimitFor([...mcq(5), ...text(3)])).toBe(5 * 4 + 3 * 8);
-  });
-  it("never goes under 20 minutes", () => {
-    expect(timeLimitFor(mcq(2))).toBe(20);
-    expect(timeLimitFor([])).toBe(20);
   });
 });
 

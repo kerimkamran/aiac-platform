@@ -89,20 +89,7 @@ export function questionsPerCompetencyFor(total: number, competencyCount: number
   return Math.max(MIN_ITEMS_PER_COMPETENCY, Math.ceil(total / competencyCount));
 }
 
-// Time limit derived from the item types: a situational multiple-choice item
-// takes about 4 minutes, an open written answer about 8. Never under 20 min.
-export const MINUTES_PER_MCQ = 4;
-export const MINUTES_PER_OPEN = 8;
-// Rating every option takes a minute longer than picking one (Batch 38).
-export const MINUTES_PER_RATE_ALL = 5;
-export const MIN_TIME_LIMIT_MINUTES = 20;
-export function timeLimitFor(questions: { type: string; format?: ResponseFormat }[]): number {
-  const minutes = questions.reduce(
-    (n, q) => n + (q.type !== "mcq" ? MINUTES_PER_OPEN : q.format === "rate_all" ? MINUTES_PER_RATE_ALL : MINUTES_PER_MCQ),
-    0
-  );
-  return Math.max(MIN_TIME_LIMIT_MINUTES, minutes);
-}
+// The time limit comes from the content (Batch 40): src/lib/time-estimate.ts.
 
 // Generation is split into several smaller engine calls so a 12-competency
 // test fits the output limit and the 240 s timeout. Each call covers at most
