@@ -70,7 +70,7 @@ describe("exam screen", () => {
   // Batch 38: the newer formats draw their own controls and instructions.
   const opts = [{ key: "A", text: "One" }, { key: "B", text: "Two" }, { key: "C", text: "Three" }];
   const formatCases: [string, "rate_all" | "best_worst", (t: typeof en.candidate.exam) => string[]][] = [
-    ["rates every option", "rate_all", (t) => [t.formatRateAll, t.ratingLow, 'name="rate_q1_C"']],
+    ["rates every option", "rate_all", (t) => [t.formatRateAll, t.rating1, t.rating4, 'name="rate_q1_C"']],
     ["picks the most and least effective", "best_worst", (t) => [t.formatBestWorst, t.mostEffective, t.leastEffective, 'name="worst_q1"']],
   ];
   for (const [label, format, expected] of formatCases) {

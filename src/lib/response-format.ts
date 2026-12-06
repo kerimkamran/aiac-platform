@@ -5,28 +5,31 @@
 // 'single', so every older test behaves exactly as before):
 //
 //   single      pick the one most effective option (unchanged).
-//   rate_all    rate how effective EVERY option is, 1 (very ineffective) to
-//               5 (very effective).
+//   rate_all    rate how effective EVERY option is on the 4-point labelled
+//               scale: 1 counterproductive, 2 ineffective, 3 partly
+//               effective, 4 effective (quality standard section 6).
 //   best_worst  pick the most effective AND the least effective option.
 //
 // All three use the same graded answer key (src/lib/answer-key.ts): a score
 // 0-100 on every option, exactly one worth 100. The extra keys are derived
 // from it, so there is one key to write and review:
-//   * rate_all: each option's key rating is keyRating(score), the 0-100 score
-//     placed on the 1-5 scale.
+//   * rate_all: each option's key rating is keyRating(score): 0-24 → 1,
+//     25-49 → 2, 50-74 → 3, 75-100 → 4. The key must be stretched (one
+//     option keyed 4 and one keyed 1).
 //   * best_worst: the best is the option worth 100; the worst is the option
 //     with the lowest score, which must be unique.
 //
 // The candidate's answer travels as one string (draft, submit and
 // candidate_responses.selected_option keep their shape):
 //   single      "B"
-//   rate_all    "A=4,B=2,C=5,D=1"
+//   rate_all    "A=4,B=2,C=3,D=1"
 //   best_worst  "best=B,worst=D"
 //
 // Pure logic only. publish_assessment() in 0033 mirrors formatKeyProblem.
 // Nothing here is sent to a candidate except the format name itself.
 
 import { gradeMcq, optionScore, isValidOptionScore, FULL_CREDIT } from "@/lib/answer-key";
+import type { LevelKey } from "@/lib/levels";
 
 export const RESPONSE_FORMATS = ["single", "rate_all", "best_worst"] as const;
 export type ResponseFormat = (typeof RESPONSE_FORMATS)[number];
@@ -40,6 +43,18 @@ export function responseFormatOf(v: unknown): ResponseFormat {
   return isResponseFormat(v) ? v : "single";
 }
 
+// Owner decision: best and worst at junior level (entry), rate every option
+// at senior levels. New drafts take the level's format unless the reviewer
+// overrides it; 'single' stays for older questions and as an explicit choice.
+export function defaultFormatFor(level: LevelKey): ResponseFormat {
+  return level === "entry" ? "best_worst" : "rate_all";
+}
+
+/** The format a draft is generated with: the chosen one, or the level's default. */
+export function resolveFormat(chosen: unknown, level: LevelKey): ResponseFormat {
+  return isResponseFormat(chosen) ? chosen : defaultFormatFor(level);
+}
+
 // Staff-facing names (builder, preview, reports).
 export const RESPONSE_FORMAT_LABELS: Record<ResponseFormat, string> = {
   single: "Pick the best",
@@ -49,33 +64,55 @@ export const RESPONSE_FORMAT_LABELS: Record<ResponseFormat, string> = {
 
 export const RESPONSE_FORMAT_HELP: Record<ResponseFormat, string> = {
   single: "The candidate picks the one most effective option.",
-  rate_all: "The candidate rates every option from 1 (very ineffective) to 5 (very effective). Each rating is compared with the option's score on the same scale.",
-  best_worst: "The candidate picks the most effective and the least effective option. The least effective is the option with the lowest score, so that score must be unique.",
+  rate_all:
+    "The candidate rates every option: 1 counterproductive, 2 ineffective, 3 partly effective, 4 effective. The key rating comes from each score (0-24 is 1, 25-49 is 2, 50-74 is 3, 75-100 is 4); at least one option must be keyed 4 and one keyed 1. Needs 4 scored options.",
+  best_worst:
+    "The candidate picks the most effective and the least effective option. The least effective is the option with the lowest score, so that score must be unique. Needs 4 scored options.",
 };
 
-// The rating scale for rate_all.
+// The 4-point rating scale for rate_all (quality standard section 6).
 export const RATING_MIN = 1;
-export const RATING_MAX = 5;
-export const RATING_VALUES = [1, 2, 3, 4, 5] as const;
+export const RATING_MAX = 4;
+export const RATING_VALUES = [1, 2, 3, 4] as const;
+// Staff-facing scale names; the candidate sees them in their own language.
+export const RATING_LABELS: Record<(typeof RATING_VALUES)[number], string> = {
+  1: "Counterproductive",
+  2: "Ineffective",
+  3: "Partly effective",
+  4: "Effective",
+};
 
-// Options needed before a rate_all or best_worst item makes sense.
-export const MIN_OPTIONS_MULTI = 3;
+// Options needed before a rate_all or best_worst item is published.
+export const MIN_OPTIONS_MULTI = 4;
 
-/** An option's 0-100 score placed on the 1-5 rating scale (100 = 5, 0 = 1). */
+/** An option's 0-100 score on the 4-point scale: 0-24 → 1, 25-49 → 2, 50-74 → 3, 75-100 → 4. */
 export function keyRating(score: number): number {
-  const s = Math.max(0, Math.min(FULL_CREDIT, score));
-  return RATING_MIN + Math.round(s / 25);
+  if (score >= 75) return 4;
+  if (score >= 50) return 3;
+  if (score >= 25) return 2;
+  return 1;
 }
 
-// Credit for one rating by its distance from the key rating: exact 100,
-// one step off 60, two steps 20, further 0. A flat "3 for everything" answer
-// earns about 40, a careful answer one step off everywhere 60.
-export const RATING_CREDIT_BY_DISTANCE = [100, 60, 20] as const;
-
-export function ratingCredit(rating: number, key: number): number {
-  const d = Math.abs(rating - key);
-  return RATING_CREDIT_BY_DISTANCE[d] ?? 0;
+/** Pearson correlation, or null when either side has no spread. */
+export function pearson(xs: number[], ys: number[]): number | null {
+  const n = xs.length;
+  if (n < 2 || ys.length !== n) return null;
+  const mx = xs.reduce((a, b) => a + b, 0) / n;
+  const my = ys.reduce((a, b) => a + b, 0) / n;
+  let sxy = 0;
+  let sxx = 0;
+  let syy = 0;
+  for (let i = 0; i < n; i++) {
+    sxy += (xs[i] - mx) * (ys[i] - my);
+    sxx += (xs[i] - mx) ** 2;
+    syy += (ys[i] - my) ** 2;
+  }
+  if (sxx === 0 || syy === 0) return null;
+  return sxy / Math.sqrt(sxx * syy);
 }
+
+// The largest possible distance on the 4-point scale (also a missing rating).
+const MAX_DISTANCE = RATING_MAX - RATING_MIN;
 
 const KEY_RE = /^[A-Z]$/;
 
@@ -176,10 +213,11 @@ export function worstOption<T extends ScoredOption>(options: T[] | null | undefi
 
 /**
  * The extra publish rule for a format, on top of answerKeyProblem: a
- * rate_all or best_worst item needs at least three options, each with its own
- * score (a legacy key without scores has nothing to rate against), and a
- * best_worst item needs one option scored lower than every other. Null when
- * sound. Mirrors publish_assessment() in 0033.
+ * rate_all or best_worst item needs at least four options, each with its own
+ * score (a legacy key without scores has nothing to rate against); a
+ * best_worst item needs one option scored lower than every other; a rate_all
+ * key must be stretched: one option keyed 4 (75+) and one keyed 1 (0-24).
+ * Null when sound. Mirrors publish_assessment() in 0033.
  */
 export function formatKeyProblem(format: ResponseFormat, options: { text?: string | null; correct?: unknown; score?: unknown }[] | null | undefined): string | null {
   if (format === "single") return null;
@@ -191,16 +229,25 @@ export function formatKeyProblem(format: ResponseFormat, options: { text?: strin
     const min = Math.min(...scores);
     if (scores.filter((s) => s === min).length !== 1) return "needs one option scored lower than all the others (the least effective)";
   }
+  if (format === "rate_all") {
+    const keys = opts.map((o) => keyRating(o.score as number));
+    if (!keys.includes(4) || !keys.includes(1)) return "needs one option scored 75 or more and one scored 24 or less (keyed 4 and 1)";
+  }
   return null;
 }
 
 /**
  * Grades one multiple-choice answer for its format, 0-100 (whole number).
  *   single      the chosen option's score (unchanged from Batch 36).
- *   rate_all    the mean credit over every option; an unrated option earns 0.
- *   best_worst  half from the best pick (that option's score) and half from
- *               the worst pick (100 for the true worst, scaled down to 0 for
- *               the best option). A missing pick earns 0 for its half.
+ *   rate_all    50% distance part 100 * (1 - mean|rating - key| / 3), a
+ *               missing rating counting the full distance 3, plus 50% pattern
+ *               part 100 * max(0, pearson(ratings, key)). The pattern part is
+ *               0 when any rating is missing or all ratings are equal, so
+ *               "the same rating for everything" earns little.
+ *   best_worst  50% the best pick's score plus 50% worst credit
+ *               100 * (best - picked worst) / (best - lowest), clamped 0-100
+ *               (0 when every score is equal). A missing pick earns 0 for its
+ *               half; the same option for both earns 0 overall.
  */
 export function gradeResponse(
   format: ResponseFormat,
@@ -213,25 +260,30 @@ export function gradeResponse(
 
   if (format === "rate_all") {
     const ratings = parseRatings(raw);
-    const total = list.reduce((n, o) => {
-      const r = ratings[o.key];
-      return n + (r === undefined ? 0 : ratingCredit(r, keyRating(optionScore(o))));
-    }, 0);
-    return Math.round(total / list.length);
+    const keys = list.map((o) => keyRating(optionScore(o)));
+    const given = list.map((o) => ratings[o.key]);
+    const distance = given.reduce<number>((n, r, i) => n + (r === undefined ? MAX_DISTANCE : Math.abs(r - keys[i])), 0) / list.length;
+    const distancePart = 100 * (1 - distance / MAX_DISTANCE);
+    const complete = given.every((r) => r !== undefined);
+    const r = complete ? pearson(given as number[], keys) : null;
+    const patternPart = r === null ? 0 : 100 * Math.max(0, r);
+    return Math.round(0.5 * distancePart + 0.5 * patternPart);
   }
 
   const bw = parseBestWorst(raw);
+  if (bw.best && bw.best === bw.worst) return 0;
   const byKey = new Map(list.map((o) => [o.key, o]));
   const best = bw.best ? byKey.get(bw.best) : undefined;
-  const worst = bw.worst && bw.worst !== bw.best ? byKey.get(bw.worst) : undefined;
+  const worst = bw.worst ? byKey.get(bw.worst) : undefined;
   const bestCredit = best ? optionScore(best) : 0;
   let worstCredit = 0;
   if (worst) {
-    const min = Math.min(...list.map((o) => optionScore(o)));
-    const span = FULL_CREDIT - min;
-    worstCredit = span > 0 ? Math.max(0, Math.min(100, ((FULL_CREDIT - optionScore(worst)) / span) * 100)) : 0;
+    const scores = list.map((o) => optionScore(o));
+    const top = Math.max(...scores);
+    const span = top - Math.min(...scores);
+    worstCredit = span > 0 ? Math.max(0, Math.min(100, ((top - optionScore(worst)) / span) * 100)) : 0;
   }
-  return Math.round((bestCredit + worstCredit) / 2);
+  return Math.round(0.5 * bestCredit + 0.5 * worstCredit);
 }
 
 /**

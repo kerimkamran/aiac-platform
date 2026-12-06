@@ -41,7 +41,7 @@ export function AnswerKeyList({ options, format = "single" }: { options: KeyOpti
               </span>
               <span className={score >= 100 ? "text-foreground font-medium" : ""}>
                 {o.key}. {o.text}
-                {format === "rate_all" && <span className="ml-1.5 text-muted">(key rating {keyRating(score)} of 5)</span>}
+                {format === "rate_all" && <span className="ml-1.5 text-muted">(key rating {keyRating(score)} of 4)</span>}
                 {format === "best_worst" && score >= 100 && <span className="ml-1.5 text-muted">(most effective)</span>}
                 {format === "best_worst" && o.key === worstKey && <span className="ml-1.5 text-muted">(least effective)</span>}
               </span>

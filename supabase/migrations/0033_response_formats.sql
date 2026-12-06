@@ -2,18 +2,22 @@
 -- Run AFTER 0032. Safe to run twice.
 --
 --  * questions.response_format: 'single' (pick the best, as before),
---    'rate_all' (rate every option 1-5) or 'best_worst' (pick the most and
---    the least effective). Only a multiple-choice question ('mcq') may use a
+--    'rate_all' (rate every option on the 4-point scale: 1 counterproductive,
+--    2 ineffective, 3 partly effective, 4 effective) or 'best_worst' (pick the
+--    most and the least effective). Owner decision: best_worst at entry level,
+--    rate_all at senior levels; the app picks the default for new drafts. Only a multiple-choice question ('mcq') may use a
 --    format other than 'single'. Null (every existing row) means 'single', so
 --    old drafts and published tests behave exactly as before. question_type
 --    stays 'mcq'; the unused 'rating' enum value is not reused.
 --  * The key is the graded key from 0031: a 0-100 score per option, exactly
---    one worth 100. rate_all compares each rating with the option's score on
---    the 1-5 scale; best_worst keys the 100 option as best and the uniquely
---    lowest-scored option as worst (src/lib/response-format.ts).
---  * publish_assessment() is restated from 0031 with one more rule: a
---    rate_all or best_worst item has at least 3 options, every option has its
---    own score, and a best_worst item has exactly one lowest score.
+--    one worth 100. rate_all keys each option from its score (0-24 → 1,
+--    25-49 → 2, 50-74 → 3, 75-100 → 4); best_worst keys the 100 option as
+--    best and the uniquely lowest-scored option as worst
+--    (src/lib/response-format.ts).
+--  * publish_assessment() is restated from 0031 with the format rules: a
+--    rate_all or best_worst item has at least 4 options, every option has its
+--    own score; a best_worst item has exactly one lowest score; a rate_all
+--    key is stretched (one option scored 75+ and one scored 24 or less).
 --  * get_runner_questions() gains a response_format column. Its return type
 --    changes, so it is dropped and created again. Options are still rebuilt
 --    as {key, text} only: no score, flag, failure type, rationale or derived
@@ -41,7 +45,7 @@ alter table public.questions
   );
 
 comment on column public.questions.response_format is
-  'Answer format of a multiple-choice question: single (pick the best), rate_all (rate every option 1-5) or best_worst (pick the most and least effective). Null = single.';
+  'Answer format of a multiple-choice question: single (pick the best), rate_all (rate every option 1-4) or best_worst (pick the most and least effective). Null = single.';
 
 -- ---------------------------------------------------------------------------
 -- 2. Publish check: the 0031 rules plus the format rules
@@ -127,7 +131,7 @@ begin
     and q.question_type = 'mcq'
     and coalesce(q.response_format, 'single') in ('rate_all', 'best_worst')
     and (
-      (select count(*) from jsonb_array_elements(q.options) o where coalesce(btrim(o ->> 'text'), '') <> '') < 3
+      (select count(*) from jsonb_array_elements(q.options) o where coalesce(btrim(o ->> 'text'), '') <> '') < 4
       or exists (
         select 1 from jsonb_array_elements(q.options) o
         where coalesce(btrim(o ->> 'text'), '') <> '' and jsonb_typeof(o -> 'score') is distinct from 'number'
@@ -143,10 +147,24 @@ begin
             )
         ) <> 1
       )
+      or (
+        -- A stretched key: one option keyed 4 (75+) and one keyed 1 (0-24).
+        q.response_format = 'rate_all'
+        and (
+          not exists (
+            select 1 from jsonb_array_elements(q.options) o
+            where coalesce(btrim(o ->> 'text'), '') <> '' and (o ->> 'score')::numeric >= 75
+          )
+          or not exists (
+            select 1 from jsonb_array_elements(q.options) o
+            where coalesce(btrim(o ->> 'text'), '') <> '' and (o ->> 'score')::numeric < 25
+          )
+        )
+      )
     );
 
   if v_bad_format > 0 then
-    raise exception '% rate-every-option or best-and-worst question(s) need at least 3 options, a score on every option, and (best and worst) one option scored lower than all the others', v_bad_format;
+    raise exception '% rate-every-option or best-and-worst question(s) need at least 4 options with a score on each; best and worst needs one option scored lower than all the others; rate every option needs one option scored 75 or more and one scored 24 or less', v_bad_format;
   end if;
 
   perform set_config('app.publish_via_rpc', 'on', true);

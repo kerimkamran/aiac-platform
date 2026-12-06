@@ -1,7 +1,7 @@
 "use client";
 
 // The two newer multiple-choice answer formats on the exam screen (Batch 38):
-// rate every option 1-5, and pick the most and the least effective option.
+// rate every option on the 4-point labelled scale, and pick the most and the least effective option.
 // The answer is kept as one string (src/lib/response-format.ts), so drafts,
 // the server copy and submit work exactly as for a single pick. Nothing here
 // knows the answer key: options arrive as key and text only.
@@ -33,13 +33,11 @@ export function RateAllOptions({
 }) {
   const ratings = parseRatings(value);
   const rated = options.filter((o) => ratings[o.key] !== undefined).length;
+  // The four labelled steps (quality standard section 6), in the candidate's language.
+  const labels: Record<number, string> = { 1: text.rating1, 2: text.rating2, 3: text.rating3, 4: text.rating4 };
   return (
     <div>
-      <p className="mb-1 text-base font-medium text-foreground">{text.formatRateAll}</p>
-      <p className="mb-4 flex flex-wrap justify-between gap-x-4 text-sm text-muted">
-        <span>{text.ratingLow}</span>
-        <span>{text.ratingHigh}</span>
-      </p>
+      <p className="mb-4 text-base font-medium text-foreground">{text.formatRateAll}</p>
       <div className="space-y-3">
         {options.map((opt) => {
           const current = ratings[opt.key];
@@ -58,13 +56,13 @@ export function RateAllOptions({
                   {opt.text}
                 </span>
               </div>
-              <div className="mt-3 flex gap-2 pl-0 sm:pl-[3.25rem]">
+              <div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-4 sm:pl-[3.25rem]">
                 {RATING_VALUES.map((n) => {
                   const selected = current === n;
                   return (
                     <label
                       key={n}
-                      className={`grid min-h-11 min-w-11 flex-1 place-items-center rounded-md text-sm font-semibold tabular-nums ring-1 ring-inset transition-colors has-[:focus-visible]:ring-[3px] has-[:focus-visible]:ring-accent sm:flex-none ${
+                      className={`flex min-h-11 items-center gap-2 rounded-md px-3 py-2 text-sm font-semibold leading-snug ring-1 ring-inset transition-colors has-[:focus-visible]:ring-[3px] has-[:focus-visible]:ring-accent ${
                         disabled ? "cursor-not-allowed" : "cursor-pointer"
                       } ${selected ? "bg-brand text-on-primary ring-brand" : "bg-surface text-foreground ring-line-control hover:ring-line-strong"}`}
                     >
@@ -75,10 +73,11 @@ export function RateAllOptions({
                         checked={selected}
                         disabled={disabled}
                         onChange={() => onChange(setRating(value, opt.key, n))}
-                        aria-label={`${fillText(text.ratingAria, { key: opt.key })}: ${fillText(text.ratingValueAria, { value: n })}`}
+                        aria-label={`${fillText(text.ratingAria, { key: opt.key })}: ${n}, ${labels[n]}`}
                         className="sr-only"
                       />
-                      <span aria-hidden>{n}</span>
+                      <span aria-hidden className="tabular-nums">{n}</span>
+                      <span aria-hidden>{labels[n]}</span>
                     </label>
                   );
                 })}

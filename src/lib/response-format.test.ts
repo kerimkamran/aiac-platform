@@ -11,15 +11,18 @@ import {
   parseBestWorst,
   parseRatings,
   pickBestWorst,
-  ratingCredit,
+  defaultFormatFor,
+  pearson,
+  resolveFormat,
   responseFormatOf,
   setRating,
   withFormatColumn,
   worstOption,
+  type ResponseFormat,
 } from "./response-format";
 import { gradeMcq } from "./answer-key";
 import { publishChecks } from "./publish-checks";
-import { systemInstructions, timeLimitFor, validateGenerated, type GenerationOptions } from "./generation";
+import { formatRules, systemInstructions, timeLimitFor, validateGenerated, type GenerationOptions } from "./generation";
 
 // A graded key: B best (100), C runner-up (60), D weak (20), A worst (0).
 const graded = [
@@ -43,12 +46,20 @@ describe("the stored format", () => {
     expect(responseFormatOf("rate_all")).toBe("rate_all");
     expect(responseFormatOf("best_worst")).toBe("best_worst");
   });
+  it("defaults from the level: best and worst at entry, rate every option above", () => {
+    expect(defaultFormatFor("entry")).toBe("best_worst");
+    for (const l of ["senior", "manager", "director", "c_level"] as const) expect(defaultFormatFor(l)).toBe("rate_all");
+    expect(resolveFormat("", "entry")).toBe("best_worst");
+    expect(resolveFormat(null, "manager")).toBe("rate_all");
+    expect(resolveFormat("single", "manager")).toBe("single");
+    expect(resolveFormat("best_worst", "c_level")).toBe("best_worst");
+  });
 });
 
 describe("answer encoding", () => {
   it("round-trips ratings in letter order and skips bad parts", () => {
-    expect(encodeRatings({ C: 5, A: 4 })).toBe("A=4,C=5");
-    expect(parseRatings("A=4,B=9,c=2,D=x,E=,=3")).toEqual({ A: 4, C: 2 });
+    expect(encodeRatings({ C: 3, A: 4 })).toBe("A=4,C=3");
+    expect(parseRatings("A=4,B=5,c=2,D=x,E=,=3,F=0")).toEqual({ A: 4, C: 2 });
     expect(parseRatings("")).toEqual({});
     expect(setRating("A=4", "B", 2)).toBe("A=4,B=2");
     expect(setRating("A=4,B=2", "A", 1)).toBe("A=1,B=2");
@@ -76,8 +87,8 @@ describe("a complete answer", () => {
     expect(isMcqAnswerComplete("single", KEYS, " ")).toBe(false);
   });
   it("rate_all: every option rated", () => {
-    expect(isMcqAnswerComplete("rate_all", KEYS, "A=1,B=5,C=3")).toBe(false);
-    expect(isMcqAnswerComplete("rate_all", KEYS, "A=1,B=5,C=3,D=2")).toBe(true);
+    expect(isMcqAnswerComplete("rate_all", KEYS, "A=1,B=4,C=3")).toBe(false);
+    expect(isMcqAnswerComplete("rate_all", KEYS, "A=1,B=4,C=3,D=2")).toBe(true);
   });
   it("best_worst: two different known options", () => {
     expect(isMcqAnswerComplete("best_worst", KEYS, "best=B")).toBe(false);
@@ -88,11 +99,13 @@ describe("a complete answer", () => {
 });
 
 describe("derived keys", () => {
-  it("places a 0-100 score on the 1-5 scale", () => {
-    expect([0, 12, 13, 37, 38, 60, 62, 63, 87, 88, 100].map(keyRating)).toEqual([1, 1, 2, 2, 3, 3, 3, 4, 4, 5, 5]);
+  it("places a 0-100 score on the 4-point scale", () => {
+    expect([0, 24, 25, 49, 50, 74, 75, 100].map(keyRating)).toEqual([1, 1, 2, 2, 3, 3, 4, 4]);
   });
-  it("credits a rating by its distance from the key", () => {
-    expect([5, 4, 3, 2, 1].map((r) => ratingCredit(r, 5))).toEqual([100, 60, 20, 0, 0]);
+  it("computes Pearson correlation, null without spread", () => {
+    expect(pearson([1, 2, 3], [2, 4, 6])).toBeCloseTo(1);
+    expect(pearson([1, 2, 3], [3, 2, 1])).toBeCloseTo(-1);
+    expect(pearson([2, 2, 2], [1, 2, 3])).toBeNull();
   });
   it("finds the unique lowest option as the worst", () => {
     expect(worstOption(graded)?.key).toBe("A");
@@ -107,18 +120,27 @@ describe("grading", () => {
     expect(gradeResponse("single", graded, null)).toBe(0);
   });
 
+  // Key ratings: A 0 -> 1, B 100 -> 4, C 60 -> 3, D 20 -> 1.
   it("rate_all: matching every key rating scores 100", () => {
-    // keys: A 0 -> 1, B 100 -> 5, C 60 -> 3, D 20 -> 2
-    expect(gradeResponse("rate_all", graded, "A=1,B=5,C=3,D=2")).toBe(100);
+    expect(gradeResponse("rate_all", graded, "A=1,B=4,C=3,D=1")).toBe(100);
   });
-  it("rate_all: one step off everywhere scores 60, a flat answer scores low", () => {
-    expect(gradeResponse("rate_all", graded, "A=2,B=4,C=4,D=3")).toBe(60);
-    // A 3 vs 1 -> 20, B 3 vs 5 -> 20, C 3 vs 3 -> 100, D 3 vs 2 -> 60
-    expect(gradeResponse("rate_all", graded, "A=3,B=3,C=3,D=3")).toBe(50);
-    expect(gradeResponse("rate_all", graded, "A=5,B=1,C=5,D=5")).toBe(5);
+  it("rate_all: the same rating for everything earns little (no pattern part)", () => {
+    // distance 1.25 -> 100 * (1 - 1.25/3) = 58.3, halved; pattern 0.
+    expect(gradeResponse("rate_all", graded, "A=2,B=2,C=2,D=2")).toBe(29);
+    expect(gradeResponse("rate_all", graded, "A=3,B=3,C=3,D=3")).toBe(29);
+    expect(gradeResponse("rate_all", graded, "A=1,B=1,C=1,D=1")).toBeLessThan(35);
+    expect(gradeResponse("rate_all", graded, "A=4,B=4,C=4,D=4")).toBeLessThan(35);
   });
-  it("rate_all: unrated options earn nothing", () => {
-    expect(gradeResponse("rate_all", graded, "B=5")).toBe(25);
+  it("rate_all: the right order one step off scores well; a reversed answer near nothing", () => {
+    // distance 1 -> 66.7; pearson((2,3,4,2),(1,4,3,1)) = 0.754 -> 75.4.
+    expect(gradeResponse("rate_all", graded, "A=2,B=3,C=4,D=2")).toBe(71);
+    // distance 2.5 -> 16.7; negative correlation -> 0.
+    expect(gradeResponse("rate_all", graded, "A=4,B=1,C=2,D=4")).toBe(8);
+  });
+  it("rate_all: a missing rating counts the full distance and drops the pattern part", () => {
+    // distances 3, 0, 3, 3 -> 2.25 -> 25, halved.
+    expect(gradeResponse("rate_all", graded, "B=4")).toBe(13);
+    expect(gradeResponse("rate_all", graded, "A=1,B=4,C=3")).toBe(38);
     expect(gradeResponse("rate_all", graded, "")).toBe(0);
   });
 
@@ -127,12 +149,18 @@ describe("grading", () => {
     expect(gradeResponse("best_worst", graded, "best=A,worst=B")).toBe(0);
   });
   it("best_worst: partial picks earn partial credit", () => {
-    // best C = 60; worst D: (100-20)/(100-0) = 80 -> (60+80)/2 = 70
+    // best C = 60; worst D: (100-20)/(100-0) = 80 -> 30 + 40 = 70
     expect(gradeResponse("best_worst", graded, "best=C,worst=D")).toBe(70);
     expect(gradeResponse("best_worst", graded, "best=B")).toBe(50);
     expect(gradeResponse("best_worst", graded, "worst=A")).toBe(50);
-    expect(gradeResponse("best_worst", graded, "best=B,worst=B")).toBe(50);
     expect(gradeResponse("best_worst", graded, "")).toBe(0);
+  });
+  it("best_worst: the same option for both earns 0", () => {
+    expect(gradeResponse("best_worst", graded, "best=B,worst=B")).toBe(0);
+  });
+  it("best_worst: worst credit is 0 when every option scores the same", () => {
+    const flat = graded.map((o) => ({ ...o, score: 50 }));
+    expect(gradeResponse("best_worst", flat, "best=B,worst=A")).toBe(25);
   });
 });
 
@@ -146,12 +174,12 @@ describe("rationales and staff view", () => {
   });
 
   it("describes ratings and picks next to the key", () => {
-    const rate = describeResponse("rate_all", graded, "A=1,B=4");
+    const rate = describeResponse("rate_all", graded, "A=1,B=3");
     expect(rate.map((l) => [l.key, l.picked, l.keyed, l.match])).toEqual([
       ["A", "1", "1", true],
-      ["B", "4", "5", false],
+      ["B", "3", "4", false],
       ["C", "–", "3", false],
-      ["D", "–", "2", false],
+      ["D", "–", "1", false],
     ]);
     const bw = describeResponse("best_worst", graded, "best=B,worst=D");
     expect(bw.map((l) => [l.key, l.picked, l.keyed, l.match])).toEqual([
@@ -168,10 +196,15 @@ describe("publish rules for the formats", () => {
   it("single adds nothing", () => {
     expect(formatKeyProblem("single", legacy)).toBeNull();
   });
-  it("needs three options, each with a score", () => {
+  it("needs four options, each with a score", () => {
     expect(formatKeyProblem("rate_all", graded)).toBeNull();
-    expect(formatKeyProblem("rate_all", graded.slice(0, 2))).toMatch(/at least 3/);
-    expect(formatKeyProblem("rate_all", legacy)).toMatch(/own score/);
+    expect(formatKeyProblem("best_worst", graded.slice(0, 3))).toMatch(/at least 4/);
+    expect(formatKeyProblem("rate_all", graded.slice(0, 3))).toMatch(/at least 4/);
+    expect(formatKeyProblem("rate_all", [...legacy, { key: "D", text: "Four" }])).toMatch(/own score/);
+  });
+  it("rate_all needs a stretched key: one option keyed 4 and one keyed 1", () => {
+    const noBottom = graded.map((o) => (o.key === "A" ? { ...o, score: 30 } : o.key === "D" ? { ...o, score: 25 } : o));
+    expect(formatKeyProblem("rate_all", noBottom)).toMatch(/24 or less/);
   });
   it("best_worst needs one uniquely lowest option", () => {
     expect(formatKeyProblem("best_worst", graded)).toBeNull();
@@ -214,14 +247,14 @@ describe("generation with formats", () => {
     { text: "Move the deadline yourself and tell the client after it", score: 0, failure_type: "rule_breach", rationale: "Bends a rule." },
   ];
   const STEM = "Two team leads disagree about which release goes first. Which response is the most effective, and which is the least effective?";
-  const run = (format: unknown, options = base()) =>
-    validateGenerated({ sections: [{ competencyCode: "C1", questions: [{ type: "mcq", prompt: STEM, format, options }] }] });
+  const run = (format: ResponseFormat, options = base()) =>
+    validateGenerated({ sections: [{ competencyCode: "C1", questions: [{ type: "mcq", prompt: STEM, options }] }] }, format);
 
-  it("keeps a valid format and leaves single out", () => {
+  it("gives every multiple-choice item the draft's format", () => {
     expect(run("best_worst").assessment.sections[0].questions[0].format).toBe("best_worst");
     expect(run("rate_all").assessment.sections[0].questions[0].format).toBe("rate_all");
     expect(run("single").assessment.sections[0].questions[0].format).toBeUndefined();
-    expect(run("rating").assessment.sections[0].questions[0].format).toBeUndefined();
+    expect(validateGenerated({ sections: [{ competencyCode: "C1", questions: [{ type: "mcq", prompt: STEM, options: base() }] }] }).assessment.sections[0].questions[0].format).toBeUndefined();
   });
 
   it("drops a best-and-worst item with no single lowest option", () => {
@@ -231,13 +264,21 @@ describe("generation with formats", () => {
     expect(report.droppedReasons[0]).toMatch(/best-and-worst/);
   });
 
+  it("drops a rate-every-option item whose key is not stretched", () => {
+    const flat = base().map((o) => (o.score === 0 ? { ...o, score: 25 } : o.score === 20 ? { ...o, score: 30 } : o));
+    const { report } = run("rate_all", flat);
+    expect(report.droppedQuestions).toBe(1);
+    expect(report.droppedReasons[0]).toMatch(/rate-every-option/);
+  });
+
   const options: GenerationOptions = { language: "en", level: "manager", purpose: "hiring", questionTotal: 14, mix: "balanced", context: [] };
-  it("asks for formats only when the reviewer chose mixed", () => {
-    expect(systemInstructions(3, options)).not.toContain("ANSWER FORMATS");
-    expect(systemInstructions(3, { ...options, answerFormats: "single" })).not.toContain('"format"');
-    const mixed = systemInstructions(3, { ...options, answerFormats: "mixed" });
-    expect(mixed).toContain("ANSWER FORMATS");
-    expect(mixed).toContain('"format"?: "single" | "rate_all" | "best_worst"');
+  it("adds the format's rules to the prompt", () => {
+    expect(systemInstructions(3, options)).not.toContain("ANSWER FORMAT");
+    expect(systemInstructions(3, { ...options, answerFormat: "single" })).not.toContain("ANSWER FORMAT");
+    const rate = systemInstructions(3, { ...options, answerFormat: "rate_all" });
+    expect(rate).toContain(formatRules("rate_all"));
+    expect(rate).toContain("counterproductive");
+    expect(systemInstructions(3, { ...options, answerFormat: "best_worst" })).toContain(formatRules("best_worst"));
   });
 
   it("gives a rate-every-option item a minute more", () => {

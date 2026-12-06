@@ -46,8 +46,9 @@ export function publishChecks(input: { sections: CheckSection[] }): PublishCheck
     // best answer worth 100; legacy rows with one correct option still pass.
     return answerKeyProblem(q.options) !== null;
   }).length;
-  // Rate-every-option and best-and-worst items (0033): three or more options,
-  // a score on each, and for best and worst one uniquely lowest score.
+  // Rate-every-option and best-and-worst items (0033): four or more options,
+  // a score on each; best and worst has one uniquely lowest score; rate every
+  // option has a stretched key (one option keyed 4, one keyed 1).
   const badFormat = questions.filter(
     (q) => q.question_type === "mcq" && formatKeyProblem(responseFormatOf(q.response_format), q.options) !== null
   ).length;
@@ -68,7 +69,7 @@ export function publishChecks(input: { sections: CheckSection[] }): PublishCheck
       ? [
           {
             label:
-              "Every rate-every-option and best-and-worst question has at least 3 scored options, and each best-and-worst question has one option scored lower than all the others",
+              "Every rate-every-option and best-and-worst question has at least 4 scored options; each best-and-worst question has one option scored lower than all the others; each rate-every-option question has one option scored 75 or more and one scored 24 or less",
             ok: badFormat === 0,
             blocking: true,
           },

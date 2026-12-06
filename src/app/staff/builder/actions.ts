@@ -15,8 +15,6 @@ import {
   translateAssessmentText,
   questionTotalFor,
   timeLimitFor,
-  isAnswerFormatMix,
-  type AnswerFormatMix,
   type AssessmentLength,
   type QuestionMix,
   type GenerationLanguage,
@@ -27,7 +25,7 @@ import { prepareContext, type ContextItem, MAX_REFERENCE_FILES, REFERENCE_FILE_M
 import { MAX_COMPETENCIES } from "./new/types";
 import { sectionMinimumProblems } from "@/lib/publish-checks";
 import { parseOptionForm, toStoredOptions, type KeyOption } from "@/lib/answer-key";
-import { formatKeyProblem, responseFormatOf, withFormatColumn, RESPONSE_FORMAT_LABELS, type ResponseFormat } from "@/lib/response-format";
+import { formatKeyProblem, resolveFormat, responseFormatOf, withFormatColumn, RESPONSE_FORMAT_LABELS, type ResponseFormat } from "@/lib/response-format";
 import { LEVELS, isLevelKey, includesLeadership, levelLabelFor, type LevelKey } from "@/lib/levels";
 import { isDifficulty, resolveDifficulty, type Difficulty } from "@/lib/difficulty";
 
@@ -479,8 +477,9 @@ export type DraftInput = {
   mix: QuestionMix;
   // The difficulty dial. Missing or unknown = the level's default.
   difficulty?: Difficulty | null;
-  // Answer formats (Batch 38): "single" or "mixed". Missing = "single".
-  answerFormats?: AnswerFormatMix | null;
+  // Answer format of the draft's multiple-choice items (Batch 38). Missing or
+  // unknown = the level's default (entry: best_worst, others: rate_all).
+  answerFormat?: ResponseFormat | null;
   engine: EngineKey | null;
   instructions: string;
   jobDescription: string;
@@ -552,7 +551,7 @@ export async function generateDraft(input: DraftInput): Promise<DraftResult> {
   }
 
   const difficulty = resolveDifficulty(input.difficulty, input.level);
-  const answerFormats: AnswerFormatMix = isAnswerFormatMix(input.answerFormats) ? input.answerFormats : "single";
+  const answerFormat = resolveFormat(input.answerFormat, input.level);
   const levelLabel = levelLabelFor(input.level, input.language);
   const customTitle = (input.customTitle ?? "").trim().slice(0, 120);
   const draftTitle = customTitle || `${title} — ${levelLabel}`;
@@ -623,7 +622,7 @@ export async function generateDraft(input: DraftInput): Promise<DraftResult> {
   const contextItems: ContextItem[] = prepared.items;
   const contextSnapshot = {
     difficulty,
-    answerFormats,
+    answerFormat,
     contextSent: contextItems.length > 0,
     items: contextItems.map((c) => ({ label: c.label, chars: c.text.length })),
     trimmed: prepared.trimmed,
@@ -659,7 +658,7 @@ export async function generateDraft(input: DraftInput): Promise<DraftResult> {
       questionTotal: questionTotalFor(input.length, levelComps.length),
       mix: input.mix,
       difficulty,
-      answerFormats,
+      answerFormat,
       position: { title },
       context: contextItems,
     });
@@ -701,7 +700,7 @@ export async function generateDraft(input: DraftInput): Promise<DraftResult> {
         dropped: result.report.droppedQuestions,
         calls: result.calls,
         difficulty,
-        answerFormats,
+        answerFormat,
         short: (result.report.shortCompetencies ?? []).map((c) => c.code),
       },
     });

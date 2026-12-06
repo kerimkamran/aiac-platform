@@ -108,7 +108,9 @@ export default async function AssessmentPreviewPage({ params }: { params: Promis
                             <span>{o.text}</span>
                           </div>
                           {responseFormatOf(q.response_format) === "rate_all" && (
-                            <p className="mt-2 pl-6 text-xs tabular-nums">{RATING_VALUES.join("  ·  ")}</p>
+                            <p className="mt-2 pl-6 text-xs">
+                              {RATING_VALUES.map((n) => `${n} ${exam[`rating${n}`]}`).join("  ·  ")}
+                            </p>
                           )}
                           {responseFormatOf(q.response_format) === "best_worst" && (
                             <p className="mt-2 pl-6 text-xs">
