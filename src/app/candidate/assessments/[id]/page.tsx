@@ -3,6 +3,7 @@ import Link from "next/link";
 import { redirect } from "next/navigation";
 import { logIntegrityEvent, saveDraft, startAssessment, submitAssessment } from "./actions";
 import { AssessmentRunner, type RunnerSection } from "./runner";
+import { responseFormatOf } from "@/lib/response-format";
 import { ProctoredAssessmentRunner } from "./proctoring-gate";
 import { Icon } from "@/components/ui/Icon";
 import { Card } from "@/components/ui/Surfaces";
@@ -165,6 +166,8 @@ export default async function TakeAssessmentPage({ params }: { params: Promise<{
     question_type: string;
     prompt: string;
     options: { key: string; text: string }[] | null;
+    // 0033: the answer format (never the key). Absent before the migration.
+    response_format?: string | null;
   };
 
   const rows = (runnerRows || []) as unknown as RunnerRow[];
@@ -180,6 +183,7 @@ export default async function TakeAssessmentPage({ params }: { params: Promise<{
       type: r.question_type,
       prompt: r.prompt,
       options: r.options || [],
+      format: responseFormatOf(r.response_format),
     });
   }
   const runnerSections: RunnerSection[] = sectionOrder.map((sid) => sectionMap.get(sid)!);

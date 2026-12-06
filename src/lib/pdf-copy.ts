@@ -38,6 +38,11 @@ type PdfCopy = {
   reviewerScore: (score: number, from: number) => string;
   // Graded answer key (Batch 36), staff copy only: e.g. "Option chosen: B (partial credit 60/100)".
   optionChosen: (key: string, kind: "full" | "partial" | "none", score: number) => string;
+  // Rate every option / best and worst (Batch 38), staff copy only.
+  answerRatings: string;
+  answerBestWorst: string;
+  mostEffective: string;
+  leastEffective: string;
   decisionLog: string;
   generated: (when: string) => string;
   page: (p: number, total: number) => string;
@@ -79,6 +84,10 @@ export const PDF_COPY: Record<PdfLang, PdfCopy> = {
     aiRationale: (s) => `AI rationale (${s}/100): `,
     reviewerScore: (s, f) => `Reviewer score ${s}/100 (changed from ${f}). Reason: `,
     optionChosen: (k, kind, s) => `Option chosen: ${k} (${kind === "full" ? "full credit" : kind === "partial" ? "partial credit" : "no credit"} ${s}/100)`,
+    answerRatings: "Ratings from 1 to 5 (candidate / key):",
+    answerBestWorst: "Most and least effective (candidate / key):",
+    mostEffective: "most effective",
+    leastEffective: "least effective",
     decisionLog: "Decision Log",
     generated: (w) => `Generated ${w}`,
     page: (p, t) => `Page ${p} of ${t}`,
@@ -122,6 +131,10 @@ export const PDF_COPY: Record<PdfLang, PdfCopy> = {
     aiRationale: (s) => `Süni intellektin əsaslandırması (${s}/100): `,
     reviewerScore: (s, f) => `Yoxlayıcının balı ${s}/100 (${f}-dən dəyişdirilib). Səbəb: `,
     optionChosen: (k, kind, s) => `Seçilmiş variant: ${k} (${kind === "full" ? "tam bal" : kind === "partial" ? "qismən bal" : "bal yoxdur"} ${s}/100)`,
+    answerRatings: "1-dən 5-ə qiymətlər (namizəd / açar):",
+    answerBestWorst: "Ən effektiv və ən az effektiv (namizəd / açar):",
+    mostEffective: "ən effektiv",
+    leastEffective: "ən az effektiv",
     decisionLog: "Qərarlar tarixçəsi",
     generated: (w) => `Yaradılıb: ${w}`,
     page: (p, t) => `Səhifə ${p} / ${t}`,
@@ -165,6 +178,10 @@ export const PDF_COPY: Record<PdfLang, PdfCopy> = {
     aiRationale: (s) => `Обоснование ИИ (${s}/100): `,
     reviewerScore: (s, f) => `Балл проверяющего ${s}/100 (изменён с ${f}). Причина: `,
     optionChosen: (k, kind, s) => `Выбранный вариант: ${k} (${kind === "full" ? "полный балл" : kind === "partial" ? "частичный балл" : "без баллов"} ${s}/100)`,
+    answerRatings: "Оценки от 1 до 5 (кандидат / ключ):",
+    answerBestWorst: "Самый эффективный и самый неэффективный (кандидат / ключ):",
+    mostEffective: "самый эффективный",
+    leastEffective: "самый неэффективный",
     decisionLog: "Журнал решений",
     generated: (w) => `Создано: ${w}`,
     page: (p, t) => `Страница ${p} из ${t}`,

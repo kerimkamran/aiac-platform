@@ -31,7 +31,8 @@ import { LEVELS, isLevelKey } from "@/lib/levels";
 import { DIFFICULTY_INFO, resolveDifficulty } from "@/lib/difficulty";
 import { buttonClass } from "@/components/ui/Button";
 import { SubmitButton } from "@/components/ui/SubmitButton";
-import { AnswerKeyList, OptionRowsFields } from "./AnswerKey";
+import { AnswerKeyList, OptionRowsFields, ResponseFormatField } from "./AnswerKey";
+import { RESPONSE_FORMAT_LABELS, responseFormatOf } from "@/lib/response-format";
 import type { KeyOption } from "@/lib/answer-key";
 
 const TOAST_SPECS: ToastSpec[] = [
@@ -104,7 +105,7 @@ export default async function BuilderDetailPage({
   const [{ data: sections }, { data: competencies }, { data: invitees }, { data: proctoring }] = await Promise.all([
     supabase
       .from("assessment_sections")
-      .select("id, title, sequence, competency_id, target_score, competencies(name, category), questions(id, question_type, prompt, options, weight, sequence)")
+      .select("id, title, sequence, competency_id, target_score, competencies(name, category), questions(*)")
       .eq("assessment_id", id)
       .order("sequence"),
     supabase.from("competencies").select("id, name, category").order("category").order("name"),
@@ -330,6 +331,8 @@ export default async function BuilderDetailPage({
               options: KeyOption[] | null;
               weight: number;
               sequence: number;
+              // 0033; absent before the migration (then 'single').
+              response_format?: string | null;
             }[]).sort((a, b) => a.sequence - b.sequence);
             return (
               <Card key={section.id} className="p-6">
@@ -412,7 +415,12 @@ export default async function BuilderDetailPage({
                         <div className="flex items-center gap-1.5 shrink-0">
                           <span className="inline-flex items-center gap-1 text-xs font-semibold text-muted bg-background ring-1 ring-inset ring-line px-2 py-1 rounded-full">
                             <Icon name={q.question_type === "mcq" ? "checkCircle" : "file"} className="w-3 h-3" />
-                            {q.question_type === "mcq" ? "MCQ" : "Open"} · w{q.weight}
+                            {q.question_type === "mcq"
+                              ? responseFormatOf(q.response_format) === "single"
+                                ? "MCQ"
+                                : `MCQ · ${RESPONSE_FORMAT_LABELS[responseFormatOf(q.response_format)]}`
+                              : "Open"}{" "}
+                            · w{q.weight}
                           </span>
                           <div className="flex items-center gap-0.5">
                             <form action={moveQuestion.bind(null, q.id, section.id, id, "up")}>
@@ -447,7 +455,9 @@ export default async function BuilderDetailPage({
                           </form>
                         </div>
                       </div>
-                      {q.options && q.options.length > 0 && <AnswerKeyList options={q.options} />}
+                      {q.options && q.options.length > 0 && (
+                        <AnswerKeyList options={q.options} format={q.question_type === "mcq" ? responseFormatOf(q.response_format) : "single"} />
+                      )}
                       {locked ? (
                         <p className="text-xs text-muted mt-2">Locked: candidates have started this assessment.</p>
                       ) : (
@@ -464,7 +474,12 @@ export default async function BuilderDetailPage({
                               rows={3}
                               className="w-full bg-surface border border-line-control rounded-xl px-3 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-accent"
                             />
-                            {q.question_type === "mcq" && <OptionRowsFields idPrefix={`edit-${q.id}`} options={q.options} />}
+                            {q.question_type === "mcq" && (
+                              <>
+                                <ResponseFormatField idPrefix={`edit-${q.id}`} value={responseFormatOf(q.response_format)} />
+                                <OptionRowsFields idPrefix={`edit-${q.id}`} options={q.options} />
+                              </>
+                            )}
                             <SubmitButton size="sm" pendingLabel="Saving…">
                               Save question
                             </SubmitButton>
@@ -517,7 +532,8 @@ export default async function BuilderDetailPage({
                     />
                     <details>
                       <summary className="cursor-pointer text-xs font-semibold text-accent-dark list-none">Multiple choice: options and answer key</summary>
-                      <div className="mt-2">
+                      <div className="mt-2 space-y-3">
+                        <ResponseFormatField idPrefix={`add-${section.id}`} />
                         <OptionRowsFields idPrefix={`add-${section.id}`} />
                       </div>
                     </details>

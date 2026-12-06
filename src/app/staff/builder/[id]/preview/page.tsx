@@ -6,6 +6,8 @@ import { requireRole, STAFF_ROLES } from "@/lib/authz";
 import { PublishChecklist } from "../PublishChecklist";
 import { publishAssessment } from "../../actions";
 import { publishChecks, type CheckQuestion } from "@/lib/publish-checks";
+import { RATING_VALUES, responseFormatOf } from "@/lib/response-format";
+import { en } from "@/i18n/en";
 
 /** Read-only "exactly what the candidate sees" preview of an assessment,
  *  for builders to sanity-check before publishing. No timer, no proctoring,
@@ -24,11 +26,20 @@ export default async function AssessmentPreviewPage({ params }: { params: Promis
 
   const { data: sections } = await supabase
     .from("assessment_sections")
-    .select("id, title, sequence, competency_id, target_score, questions(id, question_type, prompt, options, sequence)")
+    .select("id, title, sequence, competency_id, target_score, questions(*)")
     .eq("assessment_id", id)
     .order("sequence");
 
-  type Q = { id: string; question_type: string; prompt: string; options: { key: string; text: string }[] | null; sequence: number };
+  type Q = {
+    id: string;
+    question_type: string;
+    prompt: string;
+    options: { key: string; text: string }[] | null;
+    sequence: number;
+    response_format?: string | null;
+  };
+  // The candidate's own instructions for the newer formats (English preview).
+  const exam = en.candidate.exam;
 
   const checks = publishChecks({
     sections: (sections || []).map((s) => ({
@@ -81,13 +92,29 @@ export default async function AssessmentPreviewPage({ params }: { params: Promis
                   </p>
                   {q.question_type === "mcq" && q.options ? (
                     <div className="space-y-2">
+                      {responseFormatOf(q.response_format) === "rate_all" && (
+                        <p className="text-xs text-muted">{exam.formatRateAll}</p>
+                      )}
+                      {responseFormatOf(q.response_format) === "best_worst" && (
+                        <p className="text-xs text-muted">{exam.formatBestWorst}</p>
+                      )}
                       {q.options.map((o) => (
                         <div
                           key={o.key}
-                          className="flex items-start gap-3 border border-line rounded-xl px-4 py-3 text-sm text-muted"
+                          className="border border-line rounded-xl px-4 py-3 text-sm text-muted"
                         >
-                          <span className="font-bold shrink-0">{o.key}</span>
-                          <span>{o.text}</span>
+                          <div className="flex items-start gap-3">
+                            <span className="font-bold shrink-0">{o.key}</span>
+                            <span>{o.text}</span>
+                          </div>
+                          {responseFormatOf(q.response_format) === "rate_all" && (
+                            <p className="mt-2 pl-6 text-xs tabular-nums">{RATING_VALUES.join("  ·  ")}</p>
+                          )}
+                          {responseFormatOf(q.response_format) === "best_worst" && (
+                            <p className="mt-2 pl-6 text-xs">
+                              {exam.mostEffective} · {exam.leastEffective}
+                            </p>
+                          )}
                         </div>
                       ))}
                     </div>

@@ -15,6 +15,8 @@ import {
   translateAssessmentText,
   questionTotalFor,
   timeLimitFor,
+  isAnswerFormatMix,
+  type AnswerFormatMix,
   type AssessmentLength,
   type QuestionMix,
   type GenerationLanguage,
@@ -25,6 +27,7 @@ import { prepareContext, type ContextItem, MAX_REFERENCE_FILES, REFERENCE_FILE_M
 import { MAX_COMPETENCIES } from "./new/types";
 import { sectionMinimumProblems } from "@/lib/publish-checks";
 import { parseOptionForm, toStoredOptions, type KeyOption } from "@/lib/answer-key";
+import { formatKeyProblem, responseFormatOf, withFormatColumn, RESPONSE_FORMAT_LABELS, type ResponseFormat } from "@/lib/response-format";
 import { LEVELS, isLevelKey, includesLeadership, levelLabelFor, type LevelKey } from "@/lib/levels";
 import { isDifficulty, resolveDifficulty, type Difficulty } from "@/lib/difficulty";
 
@@ -128,10 +131,14 @@ export async function addQuestion(sectionId: string, assessmentId: string, formD
   // needs two options with text, a score from 0 to 100 on each and exactly one
   // worth 100 (the best answer); letters are re-assigned after blanks are dropped.
   let options: KeyOption[] | null = null;
+  // Answer format (Batch 38): only a multiple-choice question can use one.
+  const format: ResponseFormat = questionType === "mcq" ? responseFormatOf(formData.get("response_format")) : "single";
   if (questionType === "mcq") {
     const parsed = parseOptionForm(optionFormFields(formData));
     if (!parsed.ok) fail(parsed.error);
     options = parsed.options;
+    const formatProblem = formatKeyProblem(format, options);
+    if (formatProblem) fail(`${RESPONSE_FORMAT_LABELS[format]}: this question ${formatProblem}.`);
   }
 
   const { data: last } = await supabase
@@ -150,6 +157,8 @@ export async function addQuestion(sectionId: string, assessmentId: string, formD
     competency_id: competencyId || null,
     weight,
     sequence: ((last as { sequence?: number } | null)?.sequence ?? 0) + 1,
+    // Left out for 'single', so adding an ordinary question works before 0033.
+    ...(format !== "single" ? { response_format: format } : {}),
   });
   if (error) fail(error.message);
 
@@ -277,7 +286,8 @@ async function startGenerationRun(
       idempotency_key: run.idempotencyKey,
       target_level: run.level,
       // v3: real dilemmas and the difficulty dial (Batch 37).
-      prompt_version: "v3-dilemmas",
+      // v4: rate-every-option and best-and-worst formats (Batch 38).
+      prompt_version: "v4-formats",
       context_snapshot: run.contextSnapshot,
     })
     .select("id")
@@ -438,12 +448,13 @@ async function insertGeneratedAssessment(
           competency_id: comp?.id || null,
           weight: 1,
           sequence: qi + 1,
+          response_format: q.type === "mcq" ? responseFormatOf(q.format) : "single",
         };
       });
     });
 
     if (questionRowsToInsert.length > 0) {
-      const { error: questionsError } = await supabase.from("questions").insert(questionRowsToInsert);
+      const { error: questionsError } = await supabase.from("questions").insert(withFormatColumn(questionRowsToInsert));
       if (questionsError) throw new Error(questionsError.message || "Failed to create the assessment's questions.");
     }
   } catch (e) {
@@ -468,6 +479,8 @@ export type DraftInput = {
   mix: QuestionMix;
   // The difficulty dial. Missing or unknown = the level's default.
   difficulty?: Difficulty | null;
+  // Answer formats (Batch 38): "single" or "mixed". Missing = "single".
+  answerFormats?: AnswerFormatMix | null;
   engine: EngineKey | null;
   instructions: string;
   jobDescription: string;
@@ -539,6 +552,7 @@ export async function generateDraft(input: DraftInput): Promise<DraftResult> {
   }
 
   const difficulty = resolveDifficulty(input.difficulty, input.level);
+  const answerFormats: AnswerFormatMix = isAnswerFormatMix(input.answerFormats) ? input.answerFormats : "single";
   const levelLabel = levelLabelFor(input.level, input.language);
   const customTitle = (input.customTitle ?? "").trim().slice(0, 120);
   const draftTitle = customTitle || `${title} — ${levelLabel}`;
@@ -609,6 +623,7 @@ export async function generateDraft(input: DraftInput): Promise<DraftResult> {
   const contextItems: ContextItem[] = prepared.items;
   const contextSnapshot = {
     difficulty,
+    answerFormats,
     contextSent: contextItems.length > 0,
     items: contextItems.map((c) => ({ label: c.label, chars: c.text.length })),
     trimmed: prepared.trimmed,
@@ -644,6 +659,7 @@ export async function generateDraft(input: DraftInput): Promise<DraftResult> {
       questionTotal: questionTotalFor(input.length, levelComps.length),
       mix: input.mix,
       difficulty,
+      answerFormats,
       position: { title },
       context: contextItems,
     });
@@ -685,6 +701,7 @@ export async function generateDraft(input: DraftInput): Promise<DraftResult> {
         dropped: result.report.droppedQuestions,
         calls: result.calls,
         difficulty,
+        answerFormats,
         short: (result.report.shortCompetencies ?? []).map((c) => c.code),
       },
     });
@@ -879,7 +896,8 @@ export async function duplicateAssessment(assessmentId: string) {
     supabase.from("assessments").select("*").eq("id", assessmentId).single(),
     supabase
       .from("assessment_sections")
-      .select("id, title, sequence, competency_id, target_score, questions(question_type, prompt, options, competency_id, weight, sequence)")
+      // questions(*) so the copy carries response_format (0033) when it exists.
+      .select("id, title, sequence, competency_id, target_score, questions(*)")
       .eq("assessment_id", assessmentId)
       .order("sequence"),
     supabase.from("proctoring_settings").select("*").eq("assessment_id", assessmentId).maybeSingle(),
@@ -942,6 +960,7 @@ export async function duplicateAssessment(assessmentId: string) {
       competency_id: string | null;
       weight: number;
       sequence: number;
+      response_format?: string | null;
     }[]).map((q) => ({
       section_id: newSection.id,
       question_type: q.question_type,
@@ -950,9 +969,10 @@ export async function duplicateAssessment(assessmentId: string) {
       competency_id: q.competency_id,
       weight: q.weight,
       sequence: q.sequence,
+      response_format: q.response_format,
     }));
     if (qs.length > 0) {
-      const { error: qErr } = await supabase.from("questions").insert(qs);
+      const { error: qErr } = await supabase.from("questions").insert(withFormatColumn(qs));
       if (qErr) return abandonCopy(qErr.message);
     }
   }
@@ -1021,20 +1041,31 @@ export async function updateQuestion(questionId: string, assessmentId: string, f
 
   if (await isLockedForEditing(supabase, assessmentId)) fail(LOCKED_MESSAGE);
 
-  const { data: question } = await supabase.from("questions").select("question_type").eq("id", questionId).maybeSingle();
+  // "*" so the read works before and after 0033 adds response_format.
+  const { data: question } = await supabase.from("questions").select("*").eq("id", questionId).maybeSingle();
   if (!question) fail("That question no longer exists.");
 
   const prompt = String(formData.get("prompt") || "").trim();
   if (prompt.length < 10) fail("A question needs a prompt of at least 10 characters.");
 
   let options: KeyOption[] | null = null;
+  const before = responseFormatOf((question as { response_format?: unknown }).response_format);
+  // A form without the field (older page) keeps the question's format.
+  const format: ResponseFormat =
+    question.question_type === "mcq" ? (formData.has("response_format") ? responseFormatOf(formData.get("response_format")) : before) : "single";
   if (question.question_type === "mcq") {
     const parsed = parseOptionForm(optionFormFields(formData));
     if (!parsed.ok) fail(parsed.error);
     options = parsed.options;
+    const formatProblem = formatKeyProblem(format, options);
+    if (formatProblem) fail(`${RESPONSE_FORMAT_LABELS[format]}: this question ${formatProblem}.`);
   }
 
-  const { error } = await supabase.from("questions").update({ prompt, options }).eq("id", questionId);
+  const { error } = await supabase
+    .from("questions")
+    // The format is written only when it is or was something other than 'single'.
+    .update({ prompt, options, ...(format !== "single" || before !== "single" ? { response_format: format } : {}) })
+    .eq("id", questionId);
   if (error) fail(error.message);
 
   revalidatePath(back);
@@ -1062,7 +1093,8 @@ export async function regenerateOneQuestion(questionId: string, assessmentId: st
   }
 
   const [{ data: question }, { data: assessment }] = await Promise.all([
-    supabase.from("questions").select("id, question_type, prompt, competency_id").eq("id", questionId).maybeSingle(),
+    // "*" so the read works before and after 0033 adds response_format.
+    supabase.from("questions").select("*").eq("id", questionId).maybeSingle(),
     supabase
       .from("assessments")
       .select("id, title, description, target_level, difficulty, purpose, content_language, vacancy_title, engine")
@@ -1111,6 +1143,8 @@ export async function regenerateOneQuestion(questionId: string, assessmentId: st
       context,
     }, {
       type: question!.question_type === "mcq" ? "mcq" : "text",
+      // The replacement keeps the question's answer format.
+      format: question!.question_type === "mcq" ? responseFormatOf((question as { response_format?: unknown }).response_format) : undefined,
       previousPrompt: question!.prompt,
       note,
     });
@@ -1162,7 +1196,8 @@ export async function createTranslatedVersion(assessmentId: string, formData: Fo
 
   const { data: sections } = await supabase
     .from("assessment_sections")
-    .select("id, title, sequence, competency_id, target_score, questions(id, question_type, prompt, options, weight, sequence, competency_id)")
+    // questions(*) so the copy carries response_format (0033) when it exists.
+    .select("id, title, sequence, competency_id, target_score, questions(*)")
     .eq("assessment_id", assessmentId)
     .order("sequence");
   const sectionList = sections || [];
@@ -1174,6 +1209,7 @@ export async function createTranslatedVersion(assessmentId: string, formData: Fo
     weight: number;
     sequence: number;
     competency_id: string | null;
+    response_format?: string | null;
   };
 
   const items: TranslationItem[] = [];
@@ -1280,11 +1316,12 @@ export async function createTranslatedVersion(assessmentId: string, formData: Fo
           competency_id: q.competency_id,
           weight: q.weight,
           sequence: q.sequence,
+          response_format: q.response_format,
         };
       })
     );
     if (rows.length > 0) {
-      const { error: questionsError } = await supabase.from("questions").insert(rows);
+      const { error: questionsError } = await supabase.from("questions").insert(withFormatColumn(rows));
       if (questionsError) throw new Error(questionsError.message);
     }
   } catch (e) {

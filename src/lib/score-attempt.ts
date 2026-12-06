@@ -5,7 +5,7 @@ import { isLevelKey } from "@/lib/levels";
 import { mcqRationale } from "@/lib/score-change";
 import { pickScoringEngine } from "@/lib/engine-config";
 import { scoredWithLabel } from "@/lib/engine-rules";
-import { gradeMcq } from "@/lib/answer-key";
+import { formatRationale, gradeResponse, responseFormatOf } from "@/lib/response-format";
 import { isUnreadByAi } from "@/lib/scoring";
 import { insertScoredResponse } from "@/lib/response-insert";
 
@@ -34,6 +34,8 @@ type QuestionRow = {
   weight: number | null;
   competency_id: string | null;
   options: { key: string; text?: string; correct?: boolean; score?: number }[] | null;
+  // Batch 38 (0033). Absent before the migration: then every item is 'single'.
+  response_format?: string | null;
 };
 type SectionRow = { id: string; competency_id: string; sequence: number };
 
@@ -88,7 +90,8 @@ export async function scoreAttempt(
 
   const { data: questionRows } = await db
     .from("questions")
-    .select("id, section_id, question_type, prompt, weight, competency_id, options")
+    // "*" so the read works before and after 0033 adds response_format.
+    .select("*")
     .in("section_id", sections.map((s) => s.id))
     .order("sequence");
   const questions = (questionRows || []) as QuestionRow[];
@@ -125,10 +128,13 @@ export async function scoreAttempt(
 
     if (q.question_type === "mcq") {
       const selected = answer || null;
-      // The chosen option's own score (partial credit), or 100/0 on old rows.
-      const score = gradeMcq(q.options, selected);
+      const format = responseFormatOf(q.response_format);
+      // Single: the chosen option's own score (partial credit), or 100/0 on
+      // old rows. Rate every option / best and worst: see response-format.ts.
+      const score = gradeResponse(format, q.options, selected);
       // Never names the key or another option's score.
-      const rationale = mcqRationale(selected, score);
+      const rationale =
+        format === "single" ? mcqRationale(selected, score) : formatRationale(format, (q.options || []).map((o) => o.key), selected, score);
       // Retries without scored_with if migration 0031 is not applied yet.
       const { error } = await insertScoredResponse(db, {
         candidate_assessment_id: caId,

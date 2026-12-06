@@ -10,7 +10,7 @@ import { RoleLevelPicker } from "./RoleLevelPicker";
 import { ContextCard } from "./ContextCard";
 import { MeasureCard } from "./MeasureCard";
 import { GenerationProgress } from "./GenerationProgress";
-import { questionTotalFor, type AssessmentLength, type GenerationLanguage, type QuestionMix } from "@/lib/generation";
+import { isAnswerFormatMix, questionTotalFor, type AnswerFormatMix, type AssessmentLength, type GenerationLanguage, type QuestionMix } from "@/lib/generation";
 import type { EngineKey } from "@/lib/ai-engine";
 import { DIFFICULTY_INFO, defaultDifficultyFor, isDifficulty, type Difficulty } from "@/lib/difficulty";
 import { EMPTY_ROLE_CONTEXT, MAX_COMPETENCIES, type CatalogCompetency, type CatalogEngine, type Combo, type FamilyLink, type Job, type JobFamily, type OneOff, type RoleContext } from "./types";
@@ -46,6 +46,7 @@ type Saved = {
   engine: EngineKey | "";
   customTitle?: string;
   difficulty?: Difficulty | "";
+  answerFormats?: AnswerFormatMix;
 };
 
 function leadershipSeedIds(comps: CatalogCompetency[], alreadySelected: number): string[] {
@@ -101,6 +102,8 @@ export function NewAssessmentForm({
   const [customTitle, setCustomTitle] = useState("");
   // "" = each draft follows its level's default difficulty.
   const [difficulty, setDifficulty] = useState<Difficulty | "">("");
+  // Batch 38: new drafts mix the answer formats unless the reviewer opts out.
+  const [answerFormats, setAnswerFormats] = useState<AnswerFormatMix>("mixed");
   // Leadership competencies are added once, when a manager-or-above level is
   // first chosen, so the form starts with room for them. After that the
   // reviewer's own choices are never changed.
@@ -138,6 +141,7 @@ export function NewAssessmentForm({
         if (saved.engine !== undefined) setEngine(saved.engine);
         if (saved.customTitle) setCustomTitle(saved.customTitle);
         if (isDifficulty(saved.difficulty)) setDifficulty(saved.difficulty);
+        if (isAnswerFormatMix(saved.answerFormats)) setAnswerFormats(saved.answerFormats);
       }
     } catch {
       // Storage can be blocked or full; the form still works without it.
@@ -149,12 +153,12 @@ export function NewAssessmentForm({
   useEffect(() => {
     if (!restored) return;
     try {
-      const saved: Saved = { jobTitle, levels, ctx, instructions, oneOffs, competencyIds, length, mix, purpose, language, engine, customTitle, difficulty };
+      const saved: Saved = { jobTitle, levels, ctx, instructions, oneOffs, competencyIds, length, mix, purpose, language, engine, customTitle, difficulty, answerFormats };
       window.sessionStorage.setItem(STORAGE_KEY, JSON.stringify(saved));
     } catch {
       // ignore
     }
-  }, [restored, jobTitle, levels, ctx, instructions, oneOffs, competencyIds, length, mix, purpose, language, engine, customTitle, difficulty]);
+  }, [restored, jobTitle, levels, ctx, instructions, oneOffs, competencyIds, length, mix, purpose, language, engine, customTitle, difficulty, answerFormats]);
 
   // Choosing a manager-or-above level seeds Leadership competencies once.
   function changeLevels(next: LevelKey[]) {
@@ -242,6 +246,7 @@ export function NewAssessmentForm({
       length,
       mix,
       difficulty: difficulty || defaultDifficultyFor(combo.level),
+      answerFormats,
       engine: effectiveEngine || null,
       instructions,
       jobDescription: ctx.jobDescription,
@@ -374,6 +379,8 @@ export function NewAssessmentForm({
           setEngine={setEngine}
           difficulty={difficulty}
           setDifficulty={setDifficulty}
+          answerFormats={answerFormats}
+          setAnswerFormats={setAnswerFormats}
           engines={engines}
           defaultEngine={defaultEngine}
           levelsIncluded={levels}
@@ -422,6 +429,8 @@ export function NewAssessmentForm({
                       .map((l) => (levels.length > 1 ? `${LEVELS[l].label}: ${DIFFICULTY_INFO[defaultDifficultyFor(l)].label}` : DIFFICULTY_INFO[defaultDifficultyFor(l)].label))
                       .join(", ")}
               </dd>
+              <dt className="text-muted">Answer formats</dt>
+              <dd className="text-foreground">{answerFormats === "mixed" ? "Mixed (pick the best, rate every option, best and worst)" : "Pick the best only"}</dd>
               <dt className="text-muted">Language</dt>
               <dd className="text-foreground">{language === "en" ? "English" : language === "az" ? "Azərbaycan dili" : "Русский"}</dd>
               <dt className="text-muted">Context for the AI</dt>

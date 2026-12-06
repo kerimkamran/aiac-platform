@@ -4,10 +4,16 @@
 // per-competency minimum (sectionMinimumProblems) before calling it.
 
 import { answerKeyProblem } from "@/lib/answer-key";
+import { formatKeyProblem, responseFormatOf } from "@/lib/response-format";
 
 export type PublishCheck = { label: string; ok: boolean; blocking: boolean };
 
-export type CheckQuestion = { question_type: string; options: { correct?: boolean; text: string; score?: number }[] | null };
+export type CheckQuestion = {
+  question_type: string;
+  options: { correct?: boolean; text: string; score?: number }[] | null;
+  // Batch 38: missing or null = 'single'.
+  response_format?: string | null;
+};
 export type CheckSection = {
   target_score: number | null;
   questions: CheckQuestion[];
@@ -40,6 +46,11 @@ export function publishChecks(input: { sections: CheckSection[] }): PublishCheck
     // best answer worth 100; legacy rows with one correct option still pass.
     return answerKeyProblem(q.options) !== null;
   }).length;
+  // Rate-every-option and best-and-worst items (0033): three or more options,
+  // a score on each, and for best and worst one uniquely lowest score.
+  const badFormat = questions.filter(
+    (q) => q.question_type === "mcq" && formatKeyProblem(responseFormatOf(q.response_format), q.options) !== null
+  ).length;
   const thin = sections.filter((s) => s.competency_id && s.questions.length < MIN_QUESTIONS_PER_COMPETENCY_SECTION);
 
   return [
@@ -53,6 +64,16 @@ export function publishChecks(input: { sections: CheckSection[] }): PublishCheck
       ok: badMcq === 0,
       blocking: true,
     },
+    ...(questions.some((q) => q.question_type === "mcq" && responseFormatOf(q.response_format) !== "single")
+      ? [
+          {
+            label:
+              "Every rate-every-option and best-and-worst question has at least 3 scored options, and each best-and-worst question has one option scored lower than all the others",
+            ok: badFormat === 0,
+            blocking: true,
+          },
+        ]
+      : []),
     {
       label:
         thin.length === 0

@@ -12,12 +12,22 @@ import type { Dict } from "@/i18n/en";
 import type { Lang } from "@/i18n";
 import { BLUR_CONFIRM_MS, LeaveTracker } from "@/lib/integrity";
 import { useIntegrityLog, type LogIntegrityAction } from "./use-integrity-log";
+import { isMcqAnswerComplete, type ResponseFormat } from "@/lib/response-format";
+import { BestWorstOptions, RateAllOptions } from "./FormatOptions";
 
 export type RunnerSection = {
   id: string;
   title: string;
-  questions: { id: string; type: string; prompt: string; options: { key: string; text: string }[] }[];
+  // format: the answer format of a multiple-choice question (Batch 38).
+  // Missing = "single". The runner never sees the answer key.
+  questions: { id: string; type: string; prompt: string; options: { key: string; text: string }[]; format?: ResponseFormat }[];
 };
+
+/** Whether a question counts as answered: a complete multiple-choice answer for its format, or any written text. */
+function isStepAnswered(q: RunnerSection["questions"][number], value: string | undefined): boolean {
+  if (q.type === "mcq") return isMcqAnswerComplete(q.format ?? "single", q.options.map((o) => o.key), value);
+  return (value || "").trim().length > 0;
+}
 
 type Step = { sectionTitle: string; sectionIndex: number; q: RunnerSection["questions"][number] };
 
@@ -436,7 +446,7 @@ export function AssessmentRunner({
   // Hidden only while there is plenty of time; low time always shows it.
   const timerShown = !timerHidden || low;
 
-  const answered = steps.filter((s) => (answers[s.q.id] || "").trim().length > 0).length;
+  const answered = steps.filter((s) => isStepAnswered(s.q, answers[s.q.id])).length;
   const flaggedCount = steps.filter((s) => flaggedSet.has(s.q.id)).length;
   const current = steps[idx];
   useEffect(() => {
@@ -482,7 +492,9 @@ export function AssessmentRunner({
         target?.getAttribute?.("role") === "button";
       if (onControl && (e.key === "Enter" || e.key === " ")) return;
 
-      if (current.q.type === "mcq") {
+      // Letter and number shortcuts pick one option, so they apply to the
+      // pick-the-best format only.
+      if (current.q.type === "mcq" && (current.q.format ?? "single") === "single") {
         const key = e.key.toUpperCase();
         const optIdx = current.q.options.findIndex((o) => o.key.toUpperCase() === key);
         if (optIdx !== -1) {
@@ -637,7 +649,7 @@ export function AssessmentRunner({
               answered={answered}
               current={reviewing ? total - 1 : idx}
               label={fillText(text.progress, { current: (reviewing ? total - 1 : idx) + 1, total, answered })}
-              answeredFlags={steps.map((s) => (answers[s.q.id] || "").trim().length > 0)}
+              answeredFlags={steps.map((s) => isStepAnswered(s.q, answers[s.q.id]))}
               className="min-w-0 flex-1"
             />
             <button
@@ -655,7 +667,7 @@ export function AssessmentRunner({
             <nav id="question-grid" aria-label={text.questionsNav} className="mt-2">
               <ol className="grid grid-cols-8 gap-1.5 sm:grid-cols-12">
                 {steps.map((s, i) => {
-                  const isAnswered = (answers[s.q.id] || "").trim().length > 0;
+                  const isAnswered = isStepAnswered(s.q, answers[s.q.id]);
                   const isFlagged = flaggedSet.has(s.q.id);
                   const isCurrent = !reviewing && i === idx;
                   return (
@@ -695,7 +707,7 @@ export function AssessmentRunner({
 
           <ol className="mt-8 grid grid-cols-5 gap-2 sm:grid-cols-8">
             {steps.map((s, i) => {
-              const isAnswered = (answers[s.q.id] || "").trim().length > 0;
+              const isAnswered = isStepAnswered(s.q, answers[s.q.id]);
               const isFlagged = flaggedSet.has(s.q.id);
               return (
                 <li key={s.q.id}>
@@ -807,7 +819,28 @@ export function AssessmentRunner({
               {current.q.prompt}
             </h2>
 
-            {current.q.type === "mcq" ? (
+            {current.q.type === "mcq" && current.q.format === "rate_all" ? (
+              <RateAllOptions
+                questionId={current.q.id}
+                options={current.q.options}
+                value={answers[current.q.id] || ""}
+                onChange={(next) => set(current.q.id, next)}
+                disabled={tabLocked}
+                text={text}
+                contentLangAttr={contentLangAttr}
+              />
+            ) : current.q.type === "mcq" && current.q.format === "best_worst" ? (
+              <BestWorstOptions
+                questionId={current.q.id}
+                questionNumber={idx + 1}
+                options={current.q.options}
+                value={answers[current.q.id] || ""}
+                onChange={(next) => set(current.q.id, next)}
+                disabled={tabLocked}
+                text={text}
+                contentLangAttr={contentLangAttr}
+              />
+            ) : current.q.type === "mcq" ? (
               <div className="space-y-3" role="radiogroup" aria-label={fillText(text.optionsAria, { n: idx + 1 })}>
                 {current.q.options.map((opt) => {
                   const selected = answers[current.q.id] === opt.key;
@@ -897,9 +930,13 @@ export function AssessmentRunner({
 
           <p className="mt-8 flex items-center gap-2 text-sm text-muted">
             <Icon name="keyboard" className="h-4 w-4 shrink-0" />
-            {current.q.type === "mcq"
-              ? text.hintMcq
-              : text.hintText}
+            {current.q.type !== "mcq"
+              ? text.hintText
+              : current.q.format === "rate_all"
+                ? text.hintRateAll
+                : current.q.format === "best_worst"
+                  ? text.hintBestWorst
+                  : text.hintMcq}
           </p>
         </main>
       )}

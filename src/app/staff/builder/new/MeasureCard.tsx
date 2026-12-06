@@ -3,7 +3,7 @@
 import { LEVELS, LEVEL_KEYS, includesLeadership, type LevelKey } from "@/lib/levels";
 import { DIFFICULTY_INFO, DIFFICULTY_KEYS, defaultDifficultyFor, type Difficulty } from "@/lib/difficulty";
 import { useState } from "react";
-import { LENGTH_TOTALS, MIN_ITEMS_PER_COMPETENCY, questionTotalFor, type AssessmentLength, type GenerationLanguage, type QuestionMix } from "@/lib/generation";
+import { LENGTH_TOTALS, MIN_ITEMS_PER_COMPETENCY, questionTotalFor, type AnswerFormatMix, type AssessmentLength, type GenerationLanguage, type QuestionMix } from "@/lib/generation";
 import type { EngineKey } from "@/lib/ai-engine";
 import type { AssessmentPurpose } from "../actions";
 import { groupByJobFamily } from "@/lib/job-families";
@@ -51,6 +51,8 @@ export function MeasureCard({
   setEngine,
   difficulty,
   setDifficulty,
+  answerFormats,
+  setAnswerFormats,
   engines,
   defaultEngine,
   levelsIncluded,
@@ -76,6 +78,8 @@ export function MeasureCard({
   // "" = each draft uses its level's default difficulty.
   difficulty: Difficulty | "";
   setDifficulty: (v: Difficulty | "") => void;
+  answerFormats: AnswerFormatMix;
+  setAnswerFormats: (v: AnswerFormatMix) => void;
   engines: CatalogEngine[];
   defaultEngine: EngineKey;
   levelsIncluded: LevelKey[];
@@ -304,6 +308,26 @@ export function MeasureCard({
                   : orderedLevels.length === 1
                     ? DIFFICULTY_INFO[defaultDifficultyFor(orderedLevels[0])].summary
                     : "Standard for Entry, Advanced for Senior to Director, Ultimate for C-level."}
+            </p>
+          </div>
+          <div className="space-y-2">
+            <label htmlFor="answer-formats" className="text-xs font-semibold text-muted block">
+              Answer formats
+            </label>
+            <select
+              id="answer-formats"
+              value={answerFormats}
+              onChange={(e) => setAnswerFormats(e.target.value === "single" ? "single" : "mixed")}
+              aria-describedby="answer-formats-help"
+              className="w-full bg-surface border border-line-control rounded-xl px-3.5 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-accent"
+            >
+              <option value="mixed">Mixed: pick the best, rate every option, best and worst</option>
+              <option value="single">Pick the best only</option>
+            </select>
+            <p id="answer-formats-help" className="text-xs text-muted">
+              {answerFormats === "mixed"
+                ? "Some multiple-choice questions ask the candidate to rate every option from 1 to 5, or to pick the most and the least effective option. All of them use the same scored answer key."
+                : "Every multiple-choice question asks the candidate to pick the one most effective option."}
             </p>
           </div>
           <div className="space-y-2">

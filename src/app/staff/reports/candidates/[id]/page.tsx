@@ -10,7 +10,8 @@ import { IntegrityPanel } from "@/components/IntegrityPanel";
 import { ExtraTimeCard } from "@/components/ExtraTimeCard";
 import { Avatar, BenchmarkCard, Card, ExecutiveSummaryCard, Icon, ProgressBar, ScoreRing, ScoringDisclosure, StatusBadge, bandFor, categoryStyle } from "@/components/ui";
 import { checkNonsense } from "@/lib/nonsense";
-import { describeChoice } from "@/lib/answer-key";
+import { creditKind, describeChoice } from "@/lib/answer-key";
+import { describeResponse, responseFormatOf } from "@/lib/response-format";
 import { isUnreadByAi, readableRationale } from "@/lib/scoring";
 import { MIN_REASON_LENGTH, MAX_REASON_LENGTH, canChangeScore, isAutoScored, isScoreAdmin } from "@/lib/score-change";
 import { RadarChart } from "@/components/charts";
@@ -127,7 +128,7 @@ export default async function CandidateReviewPage({
       .eq("candidate_assessment_id", id),
     supabase
       .from("candidate_responses")
-      .select("id, response_text, selected_option, score, ai_rationale, needs_review, scored_with, questions(prompt, question_type, options, competencies(name))")
+      .select("id, response_text, selected_option, score, ai_rationale, needs_review, scored_with, questions(*, competencies(name))")
       .eq("candidate_assessment_id", id)
       // A stable order, so "Answer 3 of 8" and "next answer to check" agree
       // with reviewAnswer()'s own ordering.
@@ -232,6 +233,8 @@ export default async function CandidateReviewPage({
       prompt: string;
       question_type: string;
       options: { key: string; text: string; correct?: boolean; score?: number }[] | null;
+      // 0033; read through questions(*), so absent before the migration.
+      response_format?: string | null;
       competencies: { name: string } | null;
     } | null;
   }[];
@@ -579,6 +582,36 @@ export default async function CandidateReviewPage({
                     >
                       “{r.response_text}”
                     </blockquote>
+                  ) : r.questions?.question_type === "mcq" && responseFormatOf(r.questions.response_format) !== "single" ? (
+                    (() => {
+                      // Rate every option / best and worst (Batch 38): the
+                      // candidate's answer next to the key, one line per option.
+                      const format = responseFormatOf(r.questions!.response_format);
+                      const lines = describeResponse(format, r.questions!.options, r.selected_option);
+                      const word = (v: string) => (v === "best" ? t.mostEffective : v === "worst" ? t.leastEffective : v || "–");
+                      const kind = creditKind(Number(r.score));
+                      const credit = fillText(kind === "full" ? t.creditFull : kind === "partial" ? t.creditPartial : t.creditNone, { score: Number(r.score) });
+                      return (
+                        <div className="text-sm text-muted mb-3">
+                          <p className="mb-1">{format === "rate_all" ? t.answerRatings : t.answerBestWorst}</p>
+                          <ul className="space-y-1">
+                            {lines.map((l) => (
+                              <li key={l.key} className="flex items-start gap-2">
+                                <span
+                                  className={`shrink-0 tabular-nums text-xs font-semibold px-1.5 py-0.5 rounded-md ${l.match ? "text-good bg-good-soft" : "text-foreground bg-background ring-1 ring-inset ring-line"}`}
+                                >
+                                  {word(l.picked)} / {word(l.keyed)}
+                                </span>
+                                <span className="text-foreground" {...contentLangAttr}>
+                                  {l.key}. {l.text}
+                                </span>
+                              </li>
+                            ))}
+                          </ul>
+                          <span className="block text-xs mt-1">{fillText(t.formatScore, { credit })}</span>
+                        </div>
+                      );
+                    })()
                   ) : (
                     <p className="text-sm text-muted mb-3">
                       {t.selected}{" "}

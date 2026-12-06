@@ -9,6 +9,7 @@ import { getT } from "@/i18n/server";
 import { pdfLang } from "@/lib/pdf-copy";
 import { candidateReportReady } from "@/lib/result-release";
 import { describeChoice } from "@/lib/answer-key";
+import { describeResponse, responseFormatOf } from "@/lib/response-format";
 
 export const runtime = "nodejs";
 
@@ -102,7 +103,7 @@ export async function GET(req: Request, { params }: { params: Promise<{ id: stri
       ? Promise.resolve({ data: [] })
       : supabase
           .from("candidate_responses")
-          .select("response_text, selected_option, score, ai_rationale, ai_score, reviewer_note, needs_review, questions(prompt, question_type, options)")
+          .select("response_text, selected_option, score, ai_rationale, ai_score, reviewer_note, needs_review, questions(*)")
           .eq("candidate_assessment_id", id)
           .order("created_at", { ascending: true })
           .order("id", { ascending: true }),
@@ -166,15 +167,19 @@ export async function GET(req: Request, { params }: { params: Promise<{ id: stri
       ai_score?: number | null;
       reviewer_note?: string | null;
       needs_review?: boolean | null;
-      questions?: { prompt: string; question_type: string; options: QOpt[] | null } | null;
+      // response_format: 0033, read through questions(*).
+      questions?: { prompt: string; question_type: string; options: QOpt[] | null; response_format?: string | null } | null;
     }[]).map((r) => {
+      const format = r.questions?.question_type === "mcq" ? responseFormatOf(r.questions.response_format) : "single";
       // A reviewer's change (0023) keeps the machine score in ai_score and
       // the reason in reviewer_note; "agree" sets neither.
       const changed = !isCandidate && r.reviewer_note && r.ai_score !== null && r.ai_score !== undefined;
       return {
         prompt: r.questions?.prompt || "",
         answer:
-          r.questions?.question_type === "mcq"
+          format !== "single"
+            ? ""
+            : r.questions?.question_type === "mcq"
             ? r.questions?.options?.find((o) => o.key === r.selected_option)?.text || r.selected_option || ""
             : r.response_text || r.selected_option || "",
         score: Number(r.score),
@@ -182,7 +187,14 @@ export async function GET(req: Request, { params }: { params: Promise<{ id: stri
         needsReview: !!r.needs_review,
         changedFrom: changed ? Number(r.ai_score) : null,
         reviewerNote: changed ? r.reviewer_note! : null,
-        choice: !isCandidate && r.questions?.question_type === "mcq" ? describeChoice(r.questions?.options, r.selected_option) : null,
+        choice:
+          !isCandidate && r.questions?.question_type === "mcq" && format === "single"
+            ? describeChoice(r.questions?.options, r.selected_option)
+            : null,
+        formatAnswer:
+          !isCandidate && format !== "single"
+            ? { format, lines: describeResponse(format, r.questions?.options, r.selected_option) }
+            : null,
       };
     }),
     decisions: !reviewerView ? [] : ((reviews || []) as unknown as { decision: string; comment: string; created_at: string; reviewer: { full_name: string } | null }[]).map(

@@ -1,0 +1,183 @@
+"use client";
+
+// The two newer multiple-choice answer formats on the exam screen (Batch 38):
+// rate every option 1-5, and pick the most and the least effective option.
+// The answer is kept as one string (src/lib/response-format.ts), so drafts,
+// the server copy and submit work exactly as for a single pick. Nothing here
+// knows the answer key: options arrive as key and text only.
+
+import { fillText } from "@/lib/dates";
+import type { Dict } from "@/i18n/en";
+import { RATING_VALUES, parseBestWorst, parseRatings, pickBestWorst, setRating } from "@/lib/response-format";
+
+type Option = { key: string; text: string };
+type Text = Dict["candidate"]["exam"];
+type LangAttr = { lang?: string };
+
+export function RateAllOptions({
+  questionId,
+  options,
+  value,
+  onChange,
+  disabled,
+  text,
+  contentLangAttr,
+}: {
+  questionId: string;
+  options: Option[];
+  value: string;
+  onChange: (next: string) => void;
+  disabled: boolean;
+  text: Text;
+  contentLangAttr: LangAttr;
+}) {
+  const ratings = parseRatings(value);
+  const rated = options.filter((o) => ratings[o.key] !== undefined).length;
+  return (
+    <div>
+      <p className="mb-1 text-base font-medium text-foreground">{text.formatRateAll}</p>
+      <p className="mb-4 flex flex-wrap justify-between gap-x-4 text-sm text-muted">
+        <span>{text.ratingLow}</span>
+        <span>{text.ratingHigh}</span>
+      </p>
+      <div className="space-y-3">
+        {options.map((opt) => {
+          const current = ratings[opt.key];
+          return (
+            <fieldset
+              key={opt.key}
+              disabled={disabled}
+              className={`rounded-card border px-4 py-3.5 ${current !== undefined ? "border-brand bg-accent-soft" : "border-line bg-surface"} ${disabled ? "opacity-50" : ""}`}
+            >
+              <legend className="sr-only">{fillText(text.ratingAria, { key: opt.key })}</legend>
+              <div className="flex items-start gap-4">
+                <span aria-hidden className="grid h-9 w-9 shrink-0 place-items-center rounded-full bg-background text-sm font-bold text-foreground ring-1 ring-inset ring-line">
+                  {opt.key}
+                </span>
+                <span className="text-base leading-snug text-foreground" {...contentLangAttr}>
+                  {opt.text}
+                </span>
+              </div>
+              <div className="mt-3 flex gap-2 pl-0 sm:pl-[3.25rem]">
+                {RATING_VALUES.map((n) => {
+                  const selected = current === n;
+                  return (
+                    <label
+                      key={n}
+                      className={`grid min-h-11 min-w-11 flex-1 place-items-center rounded-md text-sm font-semibold tabular-nums ring-1 ring-inset transition-colors has-[:focus-visible]:ring-[3px] has-[:focus-visible]:ring-accent sm:flex-none ${
+                        disabled ? "cursor-not-allowed" : "cursor-pointer"
+                      } ${selected ? "bg-brand text-on-primary ring-brand" : "bg-surface text-foreground ring-line-control hover:ring-line-strong"}`}
+                    >
+                      <input
+                        type="radio"
+                        name={`rate_${questionId}_${opt.key}`}
+                        value={n}
+                        checked={selected}
+                        disabled={disabled}
+                        onChange={() => onChange(setRating(value, opt.key, n))}
+                        aria-label={`${fillText(text.ratingAria, { key: opt.key })}: ${fillText(text.ratingValueAria, { value: n })}`}
+                        className="sr-only"
+                      />
+                      <span aria-hidden>{n}</span>
+                    </label>
+                  );
+                })}
+              </div>
+            </fieldset>
+          );
+        })}
+      </div>
+      <p className="mt-3 text-sm tabular-nums text-muted" aria-live="polite">
+        {fillText(text.ratedCount, { n: rated, total: options.length })}
+      </p>
+    </div>
+  );
+}
+
+export function BestWorstOptions({
+  questionId,
+  questionNumber,
+  options,
+  value,
+  onChange,
+  disabled,
+  text,
+  contentLangAttr,
+}: {
+  questionId: string;
+  questionNumber: number;
+  options: Option[];
+  value: string;
+  onChange: (next: string) => void;
+  disabled: boolean;
+  text: Text;
+  contentLangAttr: LangAttr;
+}) {
+  const bw = parseBestWorst(value);
+  const pill = (selected: boolean, tone: "best" | "worst") =>
+    `inline-flex min-h-11 items-center justify-center rounded-md px-3 text-sm font-semibold ring-1 ring-inset transition-colors has-[:focus-visible]:ring-[3px] has-[:focus-visible]:ring-accent ${
+      disabled ? "cursor-not-allowed" : "cursor-pointer"
+    } ${
+      selected
+        ? tone === "best"
+          ? "bg-brand text-on-primary ring-brand"
+          : "bg-warning-soft text-warning ring-warning/50"
+        : "bg-surface text-foreground ring-line-control hover:ring-line-strong"
+    }`;
+  return (
+    <div>
+      <p className="mb-4 text-base font-medium text-foreground">{text.formatBestWorst}</p>
+      {/* Two radio groups (name best_ and worst_) share the option rows. The
+          same option cannot be both: pickBestWorst clears the other pick. */}
+      <div className="space-y-3">
+        {options.map((opt) => {
+          const isBest = bw.best === opt.key;
+          const isWorst = bw.worst === opt.key;
+          return (
+            <div
+              key={opt.key}
+              className={`rounded-card border px-4 py-3.5 ${isBest ? "border-brand bg-accent-soft" : isWorst ? "border-warning/50" : "border-line bg-surface"} ${disabled ? "opacity-50" : ""}`}
+            >
+              <div className="flex items-start gap-4">
+                <span aria-hidden className="grid h-9 w-9 shrink-0 place-items-center rounded-full bg-background text-sm font-bold text-foreground ring-1 ring-inset ring-line">
+                  {opt.key}
+                </span>
+                <span className="text-base leading-snug text-foreground" {...contentLangAttr}>
+                  {opt.text}
+                </span>
+              </div>
+              <div className="mt-3 flex flex-wrap gap-2 sm:pl-[3.25rem]">
+                <label className={pill(isBest, "best")}>
+                  <input
+                    type="radio"
+                    name={`best_${questionId}`}
+                    value={opt.key}
+                    checked={isBest}
+                    disabled={disabled}
+                    onChange={() => onChange(pickBestWorst(value, "best", opt.key))}
+                    aria-label={`${fillText(text.mostEffectiveAria, { n: questionNumber })}: ${opt.key}`}
+                    className="sr-only"
+                  />
+                  <span aria-hidden>{text.mostEffective}</span>
+                </label>
+                <label className={pill(isWorst, "worst")}>
+                  <input
+                    type="radio"
+                    name={`worst_${questionId}`}
+                    value={opt.key}
+                    checked={isWorst}
+                    disabled={disabled}
+                    onChange={() => onChange(pickBestWorst(value, "worst", opt.key))}
+                    aria-label={`${fillText(text.leastEffectiveAria, { n: questionNumber })}: ${opt.key}`}
+                    className="sr-only"
+                  />
+                  <span aria-hidden>{text.leastEffective}</span>
+                </label>
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
