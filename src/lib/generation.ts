@@ -106,9 +106,16 @@ export const PAGE_MAX_DURATION_MS = 300_000;
 export const RETRY_MARGIN_MS = 15_000;
 export const MIN_RETRY_TIMEOUT_MS = 60_000;
 
-/** The timeout for a retry started `elapsedMs` after generation began, or null when no retry fits. */
-export function retryTimeoutMs(elapsedMs: number): number | null {
-  const timeout = Math.min(ENGINE_TIMEOUT_MS, PAGE_MAX_DURATION_MS - RETRY_MARGIN_MS - elapsedMs - 1);
+// After generation the draft action still saves the draft (sections and
+// questions) and logs the run; this much of the page's time is kept for that.
+export const POST_GENERATION_RESERVE_MS = 20_000;
+
+/**
+ * The timeout for a retry started `elapsedMs` after the request began, or null
+ * when no retry fits. `reserveMs` is kept free for the work after generation.
+ */
+export function retryTimeoutMs(elapsedMs: number, reserveMs = 0): number | null {
+  const timeout = Math.min(ENGINE_TIMEOUT_MS, PAGE_MAX_DURATION_MS - RETRY_MARGIN_MS - reserveMs - elapsedMs - 1);
   return timeout >= MIN_RETRY_TIMEOUT_MS ? timeout : null;
 }
 
@@ -637,7 +644,11 @@ type ChunkOutcome = { assessment: GeneratedAssessment; report: GenerationReport;
 // Runs after a chunk is generated (the critic pass, Batch 39). It gets the
 // chunk's questions and the time since generation began. It must not throw;
 // runChunkedGeneration also catches, so a failing hook never loses a chunk.
-export type ChunkHook = (assessment: GeneratedAssessment, ctx: { elapsedMs: () => number }) => Promise<CriticStats | null>;
+export type ChunkHook = (assessment: GeneratedAssessment, ctx: { elapsedMs: () => number; reserveMs: number }) => Promise<CriticStats | null>;
+
+// When the request began (so time spent before generation counts against the
+// page limit) and how much time to keep for saving afterwards.
+export type GenerationTiming = { startedAt?: number; reserveMs?: number };
 
 // A chunk is "short" when any of its competencies has fewer than three usable
 // items or no multiple-choice item. Short and failed chunks get one retry.
@@ -703,7 +714,8 @@ export async function generateAssessmentContent(
   apiKey: string,
   competencies: CompetencyForPrompt[],
   options: GenerationOptions,
-  afterChunk?: ChunkHook
+  afterChunk?: ChunkHook,
+  timing?: GenerationTiming
 ): Promise<GenerationResult> {
   if (competencies.length === 0) throw new Error("No competencies were selected for generation.");
 
@@ -714,7 +726,7 @@ export async function generateAssessmentContent(
   const call: ChunkCall = (chunk, callOptions) =>
     callEngine(engine, apiKey, system, buildUserPrompt(chunk, options), { timeoutMs: callOptions?.timeoutMs });
 
-  const result = await runChunkedGeneration(call, competencies, options.questionTotal, Date.now, options.answerFormat ?? "single", afterChunk);
+  const result = await runChunkedGeneration(call, competencies, options.questionTotal, Date.now, options.answerFormat ?? "single", afterChunk, timing);
   return { ...result, difficulty: difficultyOf(options) };
 }
 
@@ -726,17 +738,19 @@ export async function runChunkedGeneration(
   questionTotal: number,
   now: () => number = Date.now,
   format: ResponseFormat = "single",
-  afterChunk?: ChunkHook
+  afterChunk?: ChunkHook,
+  timing: GenerationTiming = {}
 ): Promise<GenerationResult> {
-  const startedAt = now();
-  const retryTimeout = () => retryTimeoutMs(now() - startedAt);
+  const startedAt = timing.startedAt ?? now();
+  const reserveMs = timing.reserveMs ?? 0;
+  const retryTimeout = () => retryTimeoutMs(now() - startedAt, reserveMs);
   const chunks = chunkCompetencies(competencies);
   const critic: CriticStats[] = [];
   const settled = await mapWithConcurrency(chunks, CHUNK_CONCURRENCY, async (chunk) => {
     const outcome = await generateChunk(call, chunk, retryTimeout, format);
     if (afterChunk) {
       try {
-        const stats = await afterChunk(outcome.assessment, { elapsedMs: () => now() - startedAt });
+        const stats = await afterChunk(outcome.assessment, { elapsedMs: () => now() - startedAt, reserveMs });
         if (stats) critic.push(stats);
       } catch {
         // The critic never fails or shrinks a draft.

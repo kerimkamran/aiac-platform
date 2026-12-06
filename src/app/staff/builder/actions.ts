@@ -11,6 +11,7 @@ import { isEngineKey } from "@/lib/engine-rules";
 import { loadEngineConfig, type LoadedEngine } from "@/lib/engine-config";
 import {
   generateAssessmentContent,
+  POST_GENERATION_RESERVE_MS,
   regenerateQuestion,
   translateAssessmentText,
   questionTotalFor,
@@ -27,12 +28,15 @@ import { parseOptionForm, toStoredOptions, type KeyOption } from "@/lib/answer-k
 import { formatKeyProblem, resolveFormat, responseFormatOf, withFormatColumn, RESPONSE_FORMAT_LABELS, type ResponseFormat } from "@/lib/response-format";
 import { LEVELS, isLevelKey, includesLeadership, levelLabelFor, type LevelKey } from "@/lib/levels";
 import { isDifficulty, resolveDifficulty, type Difficulty } from "@/lib/difficulty";
+import { OPTIONAL_COLUMNS, writeWithOptionalColumns } from "@/lib/optional-columns";
 import { followsSuggestion, manualAfterSave, suggestedTimeMinutes, timedQuestionFromRow } from "@/lib/time-estimate";
 import {
   BUILDER_PAGE_MAX_DURATION_MS,
   criticEngineOrder,
   criticSummary,
   flaggedCount,
+  editedCount,
+  questionTextChanged,
   mergeCriticStats,
   qualityAfterEdit,
   runCriticPass,
@@ -100,15 +104,18 @@ async function isLockedForEditing(supabase: Awaited<ReturnType<typeof createClie
 
 type Db = Awaited<ReturnType<typeof createClient>>;
 
-// Inserts an assessment row. time_limit_manual comes from 0035; before that
-// migration the row is saved without it (and the limit is then never
-// changed automatically, see followsSuggestion).
+// Inserts an assessment row. difficulty (0032) and time_limit_manual (0035)
+// may not exist yet: the row is then saved without the missing column (and a
+// limit without time_limit_manual is never changed automatically, see
+// followsSuggestion).
 async function insertAssessmentRow(supabase: Db, values: Record<string, unknown>) {
-  const first = await supabase.from("assessments").insert(values).select("id").single();
-  if (!first.error || !/time_limit_manual/i.test(first.error.message) || !("time_limit_manual" in values)) return first;
-  const rest = { ...values };
-  delete rest.time_limit_manual;
-  return supabase.from("assessments").insert(rest).select("id").single();
+  return writeWithOptionalColumns(values, OPTIONAL_COLUMNS.assessments, (v) => supabase.from("assessments").insert(v).select("id").single());
+}
+
+// Bulk-inserts question rows. response_format (0033) and quality (0034) may
+// not exist yet: the rows are then saved without the missing column.
+async function insertQuestionRows(supabase: Db, rows: Record<string, unknown>[]) {
+  return writeWithOptionalColumns(rows, OPTIONAL_COLUMNS.questions, (v) => supabase.from("questions").insert(v));
 }
 
 // Batch 40: the suggested time for a test, from its current questions.
@@ -119,7 +126,7 @@ async function loadSuggestedTime(supabase: Db, assessmentId: string) {
   ]);
   const level = isLevelKey(assessment?.target_level) ? (assessment!.target_level as LevelKey) : null;
   const questions = (sections || []).flatMap((s) => ((s.questions || []) as Parameters<typeof timedQuestionFromRow>[0][]).map(timedQuestionFromRow));
-  return { assessment: assessment as Record<string, unknown> | null, suggestion: suggestedTimeMinutes(questions, level) };
+  return { assessment: assessment as Record<string, unknown> | null, suggestion: suggestedTimeMinutes(questions, level), questionCount: questions.length };
 }
 
 // After questions change, a draft whose limit nobody set by hand takes the
@@ -238,14 +245,19 @@ export async function publishAssessment(assessmentId: string, formData?: FormDat
   }
 
   // Critic flags (Batch 39) do not block publishing, but the reviewer must
-  // confirm they looked at every question the AI could guess.
-  const flagged = flaggedCount((sections || []).flatMap((s) => ((s.questions as { quality?: unknown }[]) || [])));
-  if (flagged > 0 && !acceptedFlagged) {
+  // confirm they looked at every question the AI could guess, including the
+  // ones edited since and not re-checked.
+  const allQuestions = (sections || []).flatMap((s) => ((s.questions as { quality?: unknown }[]) || []));
+  const flagged = flaggedCount(allQuestions);
+  const edited = editedCount(allQuestions);
+  if (flagged + edited > 0 && !acceptedFlagged) {
+    const parts = [
+      ...(flagged > 0 ? [`${flagged} question${flagged === 1 ? " is" : "s are"} still marked "AI guessed this"`] : []),
+      ...(edited > 0 ? [`${edited} question${edited === 1 ? " was" : "s were"} edited after the AI guessed ${edited === 1 ? "it" : "them"} and not checked again`] : []),
+    ];
     redirect(
       `/staff/builder/${assessmentId}?error=` +
-        encodeURIComponent(
-          `${flagged} question${flagged === 1 ? " is" : "s are"} still marked "AI guessed this". Tick the box to confirm you checked ${flagged === 1 ? "it" : "them"}, or fix ${flagged === 1 ? "it" : "them"} first.`
-        )
+        encodeURIComponent(`${parts.join("; ")}. Tick the box to confirm you checked ${flagged + edited === 1 ? "it" : "them"}, or fix ${flagged + edited === 1 ? "it" : "them"} first.`)
     );
   }
 
@@ -253,13 +265,13 @@ export async function publishAssessment(assessmentId: string, formData?: FormDat
   if (error) {
     redirect(`/staff/builder/${assessmentId}?error=` + encodeURIComponent(error.message));
   }
-  if (flagged > 0) {
+  if (flagged + edited > 0) {
     await logAudit({
       module: "assessments",
       action: "published_with_guessable_questions",
       targetType: "assessment",
       targetId: assessmentId,
-      details: { flagged },
+      details: { flagged, editedNotRechecked: edited },
     });
   }
   revalidatePath(`/staff/builder/${assessmentId}`);
@@ -416,13 +428,16 @@ async function loadEngine(
 // The critic engine (Batch 39): an enabled engine with a key from a different
 // provider than the writer where possible (the same family shares blind
 // spots), else another engine, else the writer itself. Read with the server
-// key; the caller already checked that this person may use AI.
-async function loadCriticEngine(writer: LoadedEngine): Promise<{ engine: LoadedEngine; sameAsWriter: boolean }> {
+// key; the caller already checked that this person may use AI. When the
+// writer was sent job context, only engines approved for context
+// (allow_context) may see the questions, else the writer checks itself.
+async function loadCriticEngine(writer: LoadedEngine, contextSent: boolean): Promise<{ engine: LoadedEngine; sameAsWriter: boolean }> {
   const admin = createAdminClient();
   if (!admin) return { engine: writer, sameAsWriter: true };
   try {
-    const { data } = await admin.from("generation_engines").select("key, provider, enabled, removed_at");
-    const order = criticEngineOrder(writer.config, (data || []) as EngineChoiceRow[]);
+    const { data, error } = await admin.from("generation_engines").select("key, provider, enabled, removed_at, allow_context");
+    if (error) throw error;
+    const order = criticEngineOrder(writer.config, (data || []) as EngineChoiceRow[], { contextSent });
     // At most three other engines are tried, so a long list costs little.
     for (const key of order.filter((k) => k !== writer.config.key).slice(0, 3)) {
       const loaded = await loadEngineConfig(admin, key);
@@ -461,7 +476,7 @@ function criticLog(stats: CriticStats, final: ReturnType<typeof criticSummary>, 
 }
 
 // Staff warnings after the critic pass.
-function criticWarnings(final: ReturnType<typeof criticSummary>, notes: string[], criticLabel: string, sameAsWriter: boolean): string[] {
+function criticWarnings(final: ReturnType<typeof criticSummary>, notes: string[], criticLabel: string, sameAsWriter: boolean, contextSent: boolean): string[] {
   const out: string[] = [];
   if (final.flagged > 0) {
     out.push(
@@ -472,7 +487,9 @@ function criticWarnings(final: ReturnType<typeof criticSummary>, notes: string[]
     out.push(`${final.unchecked} multiple-choice question${final.unchecked === 1 ? " was" : "s were"} not checked by the AI critic. ${notes.join(" ")}`.trim());
   }
   if (sameAsWriter && final.checked > 0) {
-    out.push("The AI critic used the same engine that wrote the questions (no other engine is switched on), so it may share the writer's blind spots.");
+    out.push(
+      `The AI critic used the same engine that wrote the questions (${contextSent ? "no other engine approved for job descriptions and files is switched on" : "no other engine is switched on"}), so it may share the writer's blind spots.`
+    );
   }
   return out;
 }
@@ -485,10 +502,8 @@ async function updateQuestionRow(
   values: Record<string, unknown>,
   quality: unknown
 ) {
-  if (quality === undefined) return supabase.from("questions").update(values).eq("id", questionId);
-  const first = await supabase.from("questions").update({ ...values, quality }).eq("id", questionId);
-  if (first.error && /quality/i.test(first.error.message)) return supabase.from("questions").update(values).eq("id", questionId);
-  return first;
+  const row = quality === undefined ? values : { ...values, quality };
+  return writeWithOptionalColumns(row, ["quality"], (v) => supabase.from("questions").update(v).eq("id", questionId));
 }
 
 // Takes competency rows the caller already fetched (avoids a second round trip
@@ -538,9 +553,7 @@ async function insertGeneratedAssessment(
   const timeLimitMinutes = suggestedTimeMinutes(params.generated.sections.flatMap((s) => s.questions), params.level);
   const passMark = LEVELS[params.level].passMark;
 
-  const { data: assessment, error } = await supabase
-    .from("assessments")
-    .insert({
+  const { data: assessment, error } = await insertAssessmentRow(supabase, {
       organization_id: org?.id,
       title: params.title,
       description: params.description,
@@ -556,9 +569,7 @@ async function insertGeneratedAssessment(
       vacancy_title: params.vacancyTitle,
       target_level: params.level,
       difficulty: params.difficulty,
-    })
-    .select("id")
-    .single();
+    });
 
   if (error || !assessment) throw new Error(error?.message || "Failed to create the generated assessment.");
 
@@ -611,12 +622,8 @@ async function insertGeneratedAssessment(
     });
 
     if (questionRowsToInsert.length > 0) {
-      const rows = withQualityColumn(withFormatColumn(questionRowsToInsert));
-      let { error: questionsError } = await supabase.from("questions").insert(rows);
-      // Before 0034 there is no quality column: save the questions without it.
-      if (questionsError && /quality/i.test(questionsError.message) && rows.some((r) => "quality" in r)) {
-        ({ error: questionsError } = await supabase.from("questions").insert(withQualityColumn(withFormatColumn(questionRowsToInsert.map((r) => ({ ...r, quality: null }))))));
-      }
+      // Before 0033/0034 the questions are saved without the missing column.
+      const { error: questionsError } = await insertQuestionRows(supabase, withQualityColumn(withFormatColumn(questionRowsToInsert)));
       if (questionsError) throw new Error(questionsError.message || "Failed to create the assessment's questions.");
     }
   } catch (e) {
@@ -664,6 +671,9 @@ export type DraftResult =
 // combination, at most two at a time, so each draft shows its own progress and
 // can be retried without redoing the others.
 export async function generateDraft(input: DraftInput): Promise<DraftResult> {
+  // Generation and the critic count their time from here, so the checks and
+  // reads before them are inside the page's limit too.
+  const startedAt = Date.now();
   const supabase = await createClient();
   const {
     data: { user },
@@ -723,9 +733,7 @@ export async function generateDraft(input: DraftInput): Promise<DraftResult> {
   if (input.emptyDraft) {
     try {
       const { data: org } = await supabase.from("organizations").select("id").limit(1).single();
-      const { data: created, error } = await supabase
-        .from("assessments")
-        .insert({
+      const { data: created, error } = await insertAssessmentRow(supabase, {
           organization_id: org?.id,
           title: draftTitle,
           description: "",
@@ -737,9 +745,7 @@ export async function generateDraft(input: DraftInput): Promise<DraftResult> {
           vacancy_title: title,
           target_level: input.level,
           difficulty,
-        })
-        .select("id")
-        .single();
+        });
       if (error || !created) throw new Error(error?.message || "Couldn't create the draft.");
       revalidatePath("/staff/builder");
       return { ok: true, assessmentId: created.id as string, warnings: [] };
@@ -817,7 +823,7 @@ export async function generateDraft(input: DraftInput): Promise<DraftResult> {
     // Critic guessability check (Batch 39): after each chunk, a different
     // engine where possible tries to find the key without seeing it; guessed
     // items get one batched rewrite by the writer if the time allows.
-    const critic = await loadCriticEngine(engine);
+    const critic = await loadCriticEngine(engine, contextItems.length > 0);
     const afterChunk: ChunkHook = (chunk, ctx) =>
       runCriticPass(
         chunk.sections.flatMap((s) => s.questions),
@@ -826,6 +832,7 @@ export async function generateDraft(input: DraftInput): Promise<DraftResult> {
           criticLabel: critic.engine.config.label,
           rewrite: engineCall(engine),
           elapsedMs: ctx.elapsedMs,
+          reserveMs: ctx.reserveMs,
         }
       );
     const result = await generateAssessmentContent(engine.config, engine.apiKey, competencies, {
@@ -839,7 +846,7 @@ export async function generateDraft(input: DraftInput): Promise<DraftResult> {
       answerFormat,
       position: { title },
       context: contextItems,
-    }, afterChunk);
+    }, afterChunk, { startedAt, reserveMs: POST_GENERATION_RESERVE_MS });
     const criticStats = mergeCriticStats(result.critic ?? []);
     const criticFinal = criticSummary(result.assessment.sections.flatMap((s) => s.questions));
     if (result.report.droppedQuestions > 0) {
@@ -858,7 +865,7 @@ export async function generateDraft(input: DraftInput): Promise<DraftResult> {
     if (noMcq.length > 0) {
       warnings.push(`No multiple-choice question came back for: ${noMcq.map(nameOf).join(", ")}. Consider adding one to each.`);
     }
-    warnings.push(...criticWarnings(criticFinal, criticStats.notes, critic.engine.config.label, critic.sameAsWriter));
+    warnings.push(...criticWarnings(criticFinal, criticStats.notes, critic.engine.config.label, critic.sameAsWriter, contextItems.length > 0));
 
     const newId = await insertGeneratedAssessment(supabase, {
       title: draftTitle,
@@ -944,8 +951,10 @@ export async function applySuggestedTime(assessmentId: string) {
   await requireStaff();
   const supabase = await createClient();
   const back = `/staff/builder/${assessmentId}`;
-  const { assessment, suggestion } = await loadSuggestedTime(supabase, assessmentId);
+  const { assessment, suggestion, questionCount } = await loadSuggestedTime(supabase, assessmentId);
   if (!assessment) redirect(`${back}?error=` + encodeURIComponent("Assessment not found."));
+  // With no questions there is nothing to base a suggestion on.
+  if (questionCount === 0) redirect(`${back}?error=` + encodeURIComponent("Add questions first: the suggested time comes from them."));
   if (assessment.time_limit_minutes !== suggestion && (await isLockedForEditing(supabase, assessmentId))) {
     redirect(`${back}?error=` + encodeURIComponent("Candidates have started this test, so its time limit can't change. Make a copy to use a different limit."));
   }
@@ -1178,7 +1187,7 @@ export async function duplicateAssessment(assessmentId: string) {
       quality: q.quality ?? null,
     }));
     if (qs.length > 0) {
-      const { error: qErr } = await supabase.from("questions").insert(withQualityColumn(withFormatColumn(qs)));
+      const { error: qErr } = await insertQuestionRows(supabase, withQualityColumn(withFormatColumn(qs)));
       if (qErr) return abandonCopy(qErr.message);
     }
   }
@@ -1270,10 +1279,13 @@ export async function updateQuestion(questionId: string, assessmentId: string, f
 
   // A critic flag (Batch 39) describes the old wording: once staff change the
   // text, a guessed item is marked "edited" instead of "AI guessed this".
-  const oldTexts = JSON.stringify([question.prompt, ((question.options || []) as KeyOption[]).map((o) => o.text)]);
-  const newTexts = JSON.stringify([prompt, (options || []).map((o) => o.text)]);
+  // Whitespace-only changes are not edits.
+  const changed = questionTextChanged(
+    { prompt: question.prompt, options: ((question.options || []) as KeyOption[]).map((o) => o.text) },
+    { prompt, options: (options || []).map((o) => o.text) }
+  );
   const storedQuality = (question as { quality?: unknown }).quality;
-  const nextQuality = storedQuality ? qualityAfterEdit(storedQuality, oldTexts !== newTexts) : null;
+  const nextQuality = storedQuality ? qualityAfterEdit(storedQuality, changed) : null;
 
   const { error } = await updateQuestionRow(
     supabase,
@@ -1316,7 +1328,8 @@ export async function regenerateOneQuestion(questionId: string, assessmentId: st
     supabase.from("questions").select("*").eq("id", questionId).maybeSingle(),
     supabase
       .from("assessments")
-      .select("id, title, description, target_level, difficulty, purpose, content_language, vacancy_title, engine")
+      // "*" so the read works before 0032 adds difficulty.
+      .select("*")
       .eq("id", assessmentId)
       .maybeSingle(),
   ]);
@@ -1374,7 +1387,8 @@ export async function regenerateOneQuestion(questionId: string, assessmentId: st
     let criticUsage: Record<string, unknown> | undefined;
     const replaced: GeneratedQuestion = result.question;
     if (replaced.type === "mcq") {
-      const critic = await loadCriticEngine(loadedEngine);
+      // No job context is sent when regenerating one question.
+      const critic = await loadCriticEngine(loadedEngine, context.length > 0);
       const stats = await runCriticPass([replaced], {
         critic: engineCall(critic.engine, CRITIC_MAX_TOKENS),
         criticLabel: critic.engine.config.label,
@@ -1574,7 +1588,7 @@ export async function createTranslatedVersion(assessmentId: string, formData: Fo
       })
     );
     if (rows.length > 0) {
-      const { error: questionsError } = await supabase.from("questions").insert(withQualityColumn(withFormatColumn(rows)));
+      const { error: questionsError } = await insertQuestionRows(supabase, withQualityColumn(withFormatColumn(rows)));
       if (questionsError) throw new Error(questionsError.message);
     }
   } catch (e) {

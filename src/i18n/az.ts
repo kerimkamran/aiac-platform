@@ -466,8 +466,10 @@ export const az: Dict = {
       leastEffective: "Ən az effektiv",
       mostEffectiveAria: "{n}-ci sual üçün ən effektiv cavab",
       leastEffectiveAria: "{n}-ci sual üçün ən az effektiv cavab",
-      hintRateAll: "Hər cavabı qiymətləndirin, işarələmək üçün F, irəli getmək üçün Enter, suallar arasında keçmək üçün ox düymələrini basın.",
-      hintBestWorst: "Bir ən effektiv və bir ən az effektiv cavab seçin, işarələmək üçün F, irəli getmək üçün Enter, suallar arasında keçmək üçün ox düymələrini basın.",
+      hintRateAll: "Hər cavabı qiymətləndirin. Ox düymələri qiyməti dəyişir, Tab növbəti cavaba keçir, F işarələyir, Enter növbəti suala keçir.",
+      hintBestWorst: "Bir ən effektiv və bir ən az effektiv cavab seçin; eyni cavab hər ikisi ola bilməz. Ox düymələri seçimi dəyişir, Tab iki seçim arasında keçir, F işarələyir, Enter növbəti suala keçir.",
+      pickedAsMost: "artıq ən effektiv kimi seçilib",
+      pickedAsLeast: "artıq ən az effektiv kimi seçilib",
     },
     submitted: {
       expiredTitle: "Vaxt bitdi. Cavablarınız qəbul edildi.",
@@ -632,7 +634,7 @@ export const az: Dict = {
       },
       disclosureTitle: "Ballar necə hesablanır:",
       disclosureBody:
-        "Çoxseçimli suallar dərəcəli cavab açarı ilə qiymətləndirilir: ən yaxşı variant tam bal, məqbul variant qismən bal, zəif variant isə bal qazanmır. Namizəd hər variantı qiymətləndirdikdə hər qiymət açara nə qədər yaxın olduğuna görə bal qazanır və qiymətlər açardakı ardıcıllığa uyğun olmalıdır (bütün variantlara eyni qiymət verilərsə, bal sıfır olur); ən effektiv və ən az effektiv variantı seçdikdə hər seçim sualın yarısını təşkil edir. Sərbəst cavabları süni intellekt modeli kompetensiyanın davranış göstəricilərinə əsasən qiymətləndirir və hər bal üçün yazılı əsaslandırma verir; qiymətləndirmə sistemi qoşulmayıbsa, yalnız uzunluq və quruluşa baxan ehtiyat üsul işləyir. Hər iki halda etibarlılığı aşağı olan ballar insan yoxlaması üçün qeyd olunur; qərar verməzdən əvvəl cavabları və əsaslandırmanı özünüz oxuyun.",
+        "Çoxseçimli suallar dərəcəli cavab açarı ilə qiymətləndirilir: ən yaxşı variant tam bal, məqbul variant qismən bal, zəif variant isə bal qazanmır. Namizəd hər variantı qiymətləndirdikdə hər qiymət açara nə qədər yaxın olduğuna görə bal qazanır və qiymətlər açardakı ardıcıllığa uyğun olmalıdır (qiymət verilən bütün variantlara eyni qiymət verilərsə, bal sıfır olur); ən effektiv və ən az effektiv variantı seçdikdə hər seçim sualın yarısını təşkil edir. Sərbəst cavabları süni intellekt modeli kompetensiyanın davranış göstəricilərinə əsasən qiymətləndirir və hər bal üçün yazılı əsaslandırma verir; qiymətləndirmə sistemi qoşulmayıbsa, yalnız uzunluq və quruluşa baxan ehtiyat üsul işləyir. Hər iki halda etibarlılığı aşağı olan ballar insan yoxlaması üçün qeyd olunur; qərar verməzdən əvvəl cavabları və əsaslandırmanı özünüz oxuyun.",
       evidenceTitle: "Cavablar",
       evidenceIntro: "Namizədin əslində nə cavab verdiyi, hər biri üçün süni intellektin balı və əsaslandırması ilə — aşağıdakı xülasədən əvvəl bunu oxuyun.",
       checked: "{n} / {total} cavab yoxlanılıb",

@@ -30,7 +30,7 @@ export function CriticBadge({ result }: { result: CriticResult | null }) {
   if (result.status === "edited") {
     return (
       <p className="mt-2 text-xs text-muted">
-        Edited after the AI critic guessed it{result.cue ? ` (cue: ${result.cue})` : ""}.
+        Edited after the AI critic guessed it{result.cue ? ` (cue: ${result.cue})` : ""}; not checked again. You confirm it when you publish.
       </p>
     );
   }

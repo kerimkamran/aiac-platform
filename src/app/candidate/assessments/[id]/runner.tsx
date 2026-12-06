@@ -473,7 +473,7 @@ export function AssessmentRunner({
 
   /* Keyboard-first navigation: A-D (or 1-4) selects an MCQ option, Enter
      advances (or opens review on the last question), arrows step between
-     questions, F flags. Disabled while typing so it never fights with text. */
+     questions (except inside rate-all and best-and-worst controls), F flags. Disabled while typing so it never fights with text. */
   useEffect(() => {
     if (reviewing || !current) return;
     const onKeyDown = (e: KeyboardEvent) => {
@@ -491,6 +491,15 @@ export function AssessmentRunner({
         target instanceof HTMLSelectElement ||
         target?.getAttribute?.("role") === "button";
       if (onControl && (e.key === "Enter" || e.key === " ")) return;
+      // In rate-every-option and best-and-worst, the arrow keys belong to the
+      // focused radio group (change a rating or a pick), so they never move
+      // to another question from there.
+      const onFormatRadio =
+        target instanceof HTMLInputElement &&
+        target.type === "radio" &&
+        current.q.type === "mcq" &&
+        (current.q.format ?? "single") !== "single";
+      if (onFormatRadio && e.key.startsWith("Arrow")) return;
 
       // Letter and number shortcuts pick one option, so they apply to the
       // pick-the-best format only.

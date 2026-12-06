@@ -21,6 +21,8 @@ import {
   mergeCriticStats,
   parseCriticAnswer,
   qualityAfterEdit,
+  questionTextChanged,
+  editedCount,
   rewriteTimeoutMs,
   runCriticPass,
   withQualityColumn,
@@ -169,6 +171,11 @@ describe("time budget", () => {
   });
   it("uses the builder page limit for a single regeneration", () => {
     expect(criticTimeoutMs(100_000, BUILDER_PAGE_MAX_DURATION_MS)).toBeNull();
+    // A reserve for saving the draft shortens both steps by the same amount.
+    expect(criticTimeoutMs(200_000, undefined, 20_000)).toBe(PAGE_MAX_DURATION_MS - RETRY_MARGIN_MS - 20_000 - 200_000 - 1);
+    expect(criticTimeoutMs(usable - MIN_CRITIC_TIMEOUT_MS - 1, undefined, 20_000)).toBeNull();
+    expect(rewriteTimeoutMs(usable - MIN_CRITIC_TIMEOUT_MS - MIN_REWRITE_TIMEOUT_MS - 1)).not.toBeNull();
+    expect(rewriteTimeoutMs(usable - MIN_CRITIC_TIMEOUT_MS - MIN_REWRITE_TIMEOUT_MS - 1, undefined, 20_000)).toBeNull();
     expect(criticTimeoutMs(40_000, BUILDER_PAGE_MAX_DURATION_MS)).toBe(BUILDER_PAGE_MAX_DURATION_MS - RETRY_MARGIN_MS - 40_000 - 1);
   });
 
@@ -330,6 +337,20 @@ describe("choosing the critic engine", () => {
   it("falls back to the writer alone", () => {
     expect(criticEngineOrder({ key: "claude", provider: "anthropic" }, [engines[0]])).toEqual(["claude"]);
   });
+  it("with job context, uses only engines approved for context, else the writer", () => {
+    const withConsent = [
+      { key: "claude", provider: "anthropic", enabled: true, allow_context: true },
+      { key: "claude-2", provider: "anthropic", enabled: true, allow_context: true },
+      { key: "gpt", provider: "openai", enabled: true, allow_context: false },
+      { key: "gemini", provider: "google", enabled: true, allow_context: null },
+      { key: "mistral", provider: "mistral", enabled: true, allow_context: true },
+    ];
+    const writer = { key: "claude", provider: "anthropic" };
+    expect(criticEngineOrder(writer, withConsent, { contextSent: true })).toEqual(["mistral", "claude-2", "claude"]);
+    expect(criticEngineOrder(writer, withConsent.slice(0, 1).concat(withConsent[2]), { contextSent: true })).toEqual(["claude"]);
+    // Without context any enabled engine may check.
+    expect(criticEngineOrder(writer, withConsent, { contextSent: false })).toEqual(["gpt", "gemini", "mistral", "claude-2", "claude"]);
+  });
 });
 
 describe("stored quality", () => {
@@ -344,6 +365,20 @@ describe("stored quality", () => {
     expect(qualityAfterEdit(guessed, true)?.critic.status).toBe("edited");
     expect(qualityAfterEdit(guessed, false)?.critic.status).toBe("guessed");
     expect(qualityAfterEdit(null, true)).toBeNull();
+  });
+  it("whitespace-only changes are not edits", () => {
+    const before = { prompt: "You lead a team.", options: ["Act now", "Wait"] };
+    expect(questionTextChanged(before, { prompt: "  You lead a team.\n", options: ["Act now ", " Wait"] })).toBe(false);
+    expect(questionTextChanged(before, { prompt: "You  lead a\nteam.", options: ["Act now", "Wait"] })).toBe(false);
+    expect(questionTextChanged(before, { prompt: "You lead a team.", options: ["Act now", "Wait a week"] })).toBe(true);
+    expect(questionTextChanged(before, { prompt: "You lead two teams.", options: ["Act now", "Wait"] })).toBe(true);
+    expect(questionTextChanged(before, { prompt: "You lead a team.", options: ["Wait", "Act now"] })).toBe(true);
+  });
+  it("counts edited, not re-checked items apart from guessed ones", () => {
+    const edited = qualityAfterEdit(guessed, true);
+    const qs = [{ quality: guessed }, { quality: edited }, { quality: edited }, { quality: null }];
+    expect(flaggedCount(qs)).toBe(1);
+    expect(editedCount(qs)).toBe(2);
   });
   it("adds the quality column only when a row has a value", () => {
     expect(withQualityColumn([{ a: 1, quality: null }])[0]).not.toHaveProperty("quality");

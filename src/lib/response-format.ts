@@ -55,6 +55,29 @@ export function resolveFormat(chosen: unknown, level: LevelKey): ResponseFormat 
   return isResponseFormat(chosen) ? chosen : defaultFormatFor(level);
 }
 
+/**
+ * The format a hand-added multiple-choice question starts with in the
+ * builder: the format the draft was generated with (stored in its generation
+ * run), else the most common format among the draft's multiple-choice
+ * questions (a tie goes to the level's default, then the first seen), else the
+ * level's default, else "single" when nothing is known.
+ */
+export function newQuestionFormat(input: { chosen?: unknown; level?: LevelKey | null; existing?: unknown[] }): ResponseFormat {
+  if (isResponseFormat(input.chosen)) return input.chosen;
+  const counts = new Map<ResponseFormat, number>();
+  for (const f of input.existing ?? []) {
+    const format = responseFormatOf(f);
+    counts.set(format, (counts.get(format) ?? 0) + 1);
+  }
+  if (counts.size > 0) {
+    const top = Math.max(...counts.values());
+    const tied = [...counts.keys()].filter((f) => counts.get(f) === top);
+    const levelDefault = input.level ? defaultFormatFor(input.level) : null;
+    return levelDefault && tied.includes(levelDefault) ? levelDefault : tied[0];
+  }
+  return input.level ? defaultFormatFor(input.level) : "single";
+}
+
 // Staff-facing names (builder, preview, reports).
 export const RESPONSE_FORMAT_LABELS: Record<ResponseFormat, string> = {
   single: "Pick the best",
@@ -167,15 +190,16 @@ export function encodeBestWorst(bw: BestWorst): string {
 }
 
 /**
- * Picking an option as best in best_worst clears it as worst and the other
- * way round, so the two picks are always different options.
+ * Sets the best or the worst pick in best_worst. The two picks are always
+ * different options: picking the option that already holds the other pick
+ * changes nothing (the other pick is never cleared silently). The exam
+ * screen also disables that control, so arrow keys skip it.
  */
 export function pickBestWorst(raw: string | null | undefined, role: "best" | "worst", key: string): string {
   const bw = parseBestWorst(raw);
   const other = role === "best" ? "worst" : "best";
-  const next: BestWorst = { ...bw, [role]: key };
-  if (next[other] === key) next[other] = null;
-  return encodeBestWorst(next);
+  if (bw[other] === key) return encodeBestWorst(bw);
+  return encodeBestWorst({ ...bw, [role]: key });
 }
 
 /** Sets one rating in a rate_all answer. */
@@ -242,8 +266,9 @@ export function formatKeyProblem(format: ResponseFormat, options: { text?: strin
  *   rate_all    50% distance part 100 * (1 - mean|rating - key| / 3), a
  *               missing rating counting the full distance 3, plus 50% pattern
  *               part 100 * max(0, pearson(ratings, key)). The pattern part is
- *               0 when any rating is missing. The same rating on every
- *               option scores 0 for the whole item.
+ *               0 when any rating is missing. When at least two options
+ *               are rated and every rating given is the same, the whole item
+ *               scores 0 (leaving one blank does not get round the rule).
  *   best_worst  50% the best pick's score plus 50% worst credit
  *               100 * (best - picked worst) / (best - lowest), clamped 0-100
  *               (0 when every score is equal). A missing pick earns 0 for its
@@ -265,8 +290,10 @@ export function gradeResponse(
     const distance = given.reduce<number>((n, r, i) => n + (r === undefined ? MAX_DISTANCE : Math.abs(r - keys[i])), 0) / list.length;
     const distancePart = 100 * (1 - distance / MAX_DISTANCE);
     const complete = given.every((r) => r !== undefined);
-    // The standard: rating every option the same earns nothing at all.
-    if (complete && new Set(given).size === 1) return 0;
+    // The standard: rating every option the same earns nothing at all, and
+    // leaving some blank while rating the rest the same does not avoid it.
+    const rated = given.filter((r): r is number => r !== undefined);
+    if (rated.length >= 2 && new Set(rated).size === 1) return 0;
     const r = complete ? pearson(given as number[], keys) : null;
     const patternPart = r === null ? 0 : 100 * Math.max(0, r);
     return Math.round(0.5 * distancePart + 0.5 * patternPart);

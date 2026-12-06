@@ -27,10 +27,14 @@ const ID_CHUNK = 100;
 
 type Db = Awaited<ReturnType<typeof createClient>>;
 
+// A read that fails part-way means the figures would be wrong, so the page
+// shows an error instead of partial figures.
+type Loaded<T> = { rows: T[]; failed: boolean };
+
 // All answers of the given attempts, in pages (PostgREST returns at most
 // 1000 rows per request) and in chunks of attempt ids (URL length).
-async function loadResponses(supabase: Db, attemptIds: string[]): Promise<StatsResponse[]> {
-  const out: StatsResponse[] = [];
+async function loadResponses(supabase: Db, attemptIds: string[]): Promise<Loaded<StatsResponse>> {
+  const rows: StatsResponse[] = [];
   for (let i = 0; i < attemptIds.length; i += ID_CHUNK) {
     const ids = attemptIds.slice(i, i + ID_CHUNK);
     for (let from = 0; ; from += PAGE) {
@@ -40,12 +44,30 @@ async function loadResponses(supabase: Db, attemptIds: string[]): Promise<StatsR
         .in("candidate_assessment_id", ids)
         .order("id")
         .range(from, from + PAGE - 1);
-      if (error || !data) break;
-      out.push(...(data as StatsResponse[]));
+      if (error || !data) return { rows, failed: true };
+      rows.push(...(data as StatsResponse[]));
       if (data.length < PAGE) break;
     }
   }
-  return out;
+  return { rows, failed: false };
+}
+
+// Every finished attempt of the test, in pages of 1000.
+async function loadAttempts(supabase: Db, assessmentId: string): Promise<Loaded<StatsAttempt>> {
+  const rows: StatsAttempt[] = [];
+  for (let from = 0; ; from += PAGE) {
+    const { data, error } = await supabase
+      .from("candidate_assessments")
+      .select("id, candidate_id, attempt_no, status")
+      .eq("assessment_id", assessmentId)
+      .in("status", [...FINISHED_STATUSES])
+      .order("id")
+      .range(from, from + PAGE - 1);
+    if (error || !data) return { rows, failed: true };
+    rows.push(...(data as StatsAttempt[]));
+    if (data.length < PAGE) break;
+  }
+  return { rows, failed: false };
 }
 
 const pct = (n: number) => `${Math.round(n * 100)}%`;
@@ -64,18 +86,30 @@ export default async function ItemStatsPage({ params }: { params: Promise<{ id: 
   const { data: assessment } = await supabase.from("assessments").select("id, title, status").eq("id", id).maybeSingle();
   if (!assessment) notFound();
 
-  const [{ data: sections }, { data: attemptRows }] = await Promise.all([
+  const [{ data: sections, error: sectionsError }, attemptsRead] = await Promise.all([
     supabase
       .from("assessment_sections")
       .select("id, title, sequence, questions(*)")
       .eq("assessment_id", id)
       .order("sequence"),
-    supabase
-      .from("candidate_assessments")
-      .select("id, candidate_id, attempt_no, status")
-      .eq("assessment_id", id)
-      .in("status", [...FINISHED_STATUSES]),
+    loadAttempts(supabase, id),
   ]);
+  const responsesRead = sectionsError || attemptsRead.failed ? null : await loadResponses(supabase, attemptsRead.rows.map((a) => a.id));
+
+  if (!responsesRead || responsesRead.failed) {
+    return (
+      <div className="p-6 lg:p-10 max-w-6xl">
+        <Link href={`/staff/builder/${id}`} className="inline-flex items-center gap-1.5 text-sm text-muted hover:text-foreground mb-5 font-medium">
+          <Icon name="arrowLeft" className="w-4 h-4" />
+          Back to the test
+        </Link>
+        <PageHeader title="Item statistics" subtitle={assessment.title} />
+        <Callout tone="critical" title="The statistics couldn't be loaded">
+          Some of the questions or answers couldn&apos;t be read, so no figures are shown rather than incomplete ones. Reload the page to try again.
+        </Callout>
+      </div>
+    );
+  }
 
   type Q = StatsQuestion & { prompt: string; sequence: number };
   const sectionList = (sections || []).map((s) => ({
@@ -84,8 +118,8 @@ export default async function ItemStatsPage({ params }: { params: Promise<{ id: 
     questions: ((s.questions || []) as unknown as Q[]).slice().sort((a, b) => (a.sequence ?? 0) - (b.sequence ?? 0)),
   }));
   const questions = sectionList.flatMap((s) => s.questions);
-  const attempts = (attemptRows || []) as StatsAttempt[];
-  const responses = await loadResponses(supabase, attempts.map((a) => a.id));
+  const attempts = attemptsRead.rows;
+  const responses = responsesRead.rows;
   const stats = computeItemStats({ questions, attempts, responses });
   const byId = new Map(stats.items.map((s) => [s.questionId, s]));
   const flaggedItems = stats.items.filter((s) => s.flags.length > 0).length;

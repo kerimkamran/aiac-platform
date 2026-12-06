@@ -101,9 +101,33 @@ export function flaggedCount(questions: { quality?: unknown }[]): number {
 }
 
 /**
+ * Questions edited by staff after the critic guessed them, not re-checked.
+ * Shown apart from "AI guessed this" on the publish screen, but the reviewer
+ * still confirms them.
+ */
+export function editedCount(questions: { quality?: unknown }[]): number {
+  return questions.filter((q) => criticResultOf(q.quality)?.status === "edited").length;
+}
+
+/**
+ * True when the candidate-facing text really changed: the prompt or any
+ * option text, compared after trimming and collapsing whitespace, so a
+ * whitespace-only change is not an edit.
+ */
+export function questionTextChanged(
+  before: { prompt?: string | null; options?: string[] },
+  after: { prompt?: string | null; options?: string[] }
+): boolean {
+  const norm = (t: string | null | undefined) => (t ?? "").replace(/\s+/g, " ").trim();
+  const texts = (q: { prompt?: string | null; options?: string[] }) => [norm(q.prompt), ...(q.options ?? []).map(norm).filter((t) => t !== "")];
+  return JSON.stringify(texts(before)) !== JSON.stringify(texts(after));
+}
+
+/**
  * After staff edit a question's text, a "guessed" result describes the old
- * wording. It becomes "edited" (kept for the record, no longer counted).
- * Anything else is returned unchanged. Null when there is nothing stored.
+ * wording. It becomes "edited" (kept for the record and shown apart on the
+ * publish screen, where the reviewer still confirms it). Anything else is
+ * returned unchanged. Null when there is nothing stored.
  */
 export function qualityAfterEdit(raw: unknown, changed: boolean): QuestionQuality | null {
   const r = criticResultOf(raw);
@@ -249,13 +273,14 @@ export function stepTimeoutMs(
   return timeout >= step.minMs ? timeout : null;
 }
 
-export function criticTimeoutMs(elapsedMs: number, pageMs?: number): number | null {
-  return stepTimeoutMs(elapsedMs, { minMs: MIN_CRITIC_TIMEOUT_MS, capMs: CRITIC_TIMEOUT_MS, pageMs });
+/** `reserveMs` is kept free for the work after the critic (saving the draft). */
+export function criticTimeoutMs(elapsedMs: number, pageMs?: number, reserveMs = 0): number | null {
+  return stepTimeoutMs(elapsedMs, { minMs: MIN_CRITIC_TIMEOUT_MS, capMs: CRITIC_TIMEOUT_MS, reserveMs, pageMs });
 }
 
 /** A rewrite only starts when a re-check still fits after it. */
-export function rewriteTimeoutMs(elapsedMs: number, pageMs?: number): number | null {
-  return stepTimeoutMs(elapsedMs, { minMs: MIN_REWRITE_TIMEOUT_MS, capMs: REWRITE_TIMEOUT_MS, reserveMs: MIN_CRITIC_TIMEOUT_MS, pageMs });
+export function rewriteTimeoutMs(elapsedMs: number, pageMs?: number, reserveMs = 0): number | null {
+  return stepTimeoutMs(elapsedMs, { minMs: MIN_REWRITE_TIMEOUT_MS, capMs: REWRITE_TIMEOUT_MS, reserveMs: MIN_CRITIC_TIMEOUT_MS + reserveMs, pageMs });
 }
 
 // ---------------------------------------------------------------------------
@@ -319,6 +344,8 @@ export type CriticDeps = {
   // Time since the request started.
   elapsedMs: () => number;
   pageMs?: number;
+  // Time to keep free after the critic for saving the draft and logging.
+  reserveMs?: number;
   nowIso?: () => string;
 };
 
@@ -377,7 +404,7 @@ async function askCritic(
   entries: { id: string; q: GeneratedQuestion }[],
   stats: CriticStats
 ): Promise<Map<string, CriticPick> | "no_time" | "failed"> {
-  const timeout = criticTimeoutMs(deps.elapsedMs(), deps.pageMs);
+  const timeout = criticTimeoutMs(deps.elapsedMs(), deps.pageMs, deps.reserveMs);
   if (timeout === null) return "no_time";
   const items = entries.map((e) => criticItem(e.id, e.q));
   try {
@@ -440,7 +467,7 @@ export async function runCriticPass(questions: GeneratedQuestion[], deps: Critic
     if (guessed.length === 0 || !deps.rewrite) return stats;
 
     // One batched rewrite for this group, if a re-check still fits after it.
-    const rewriteTimeout = rewriteTimeoutMs(deps.elapsedMs(), deps.pageMs);
+    const rewriteTimeout = rewriteTimeoutMs(deps.elapsedMs(), deps.pageMs, deps.reserveMs);
     if (rewriteTimeout === null) {
       note(NOTE_NO_TIME_REWRITE);
       for (const g of guessed) mark(g.q, { status: "guessed", cue: g.cue, note: NOTE_NO_TIME_REWRITE });
@@ -528,16 +555,25 @@ export function criticSummary(questions: GeneratedQuestion[]): { checked: number
 // Choosing the critic engine
 // ---------------------------------------------------------------------------
 
-export type EngineChoiceRow = { key: string; provider: string; enabled: boolean; removed_at?: string | null };
+export type EngineChoiceRow = { key: string; provider: string; enabled: boolean; removed_at?: string | null; allow_context?: boolean | null };
 
 /**
  * Engines to try as the critic, best first: enabled engines from a different
  * provider than the writer (same family shares blind spots), then other
  * engines from the same provider, then the writer itself. The caller loads
  * them in order and takes the first one with a key.
+ *
+ * When the draft was written with job context (job description, notes,
+ * files), the questions may carry that context, so only engines approved for
+ * context (allow_context = true) may see them; otherwise the writer, which
+ * was already approved, checks its own work.
  */
-export function criticEngineOrder(writer: { key: string; provider: string }, engines: EngineChoiceRow[]): string[] {
-  const usable = engines.filter((e) => e.enabled && !e.removed_at && e.key !== writer.key);
+export function criticEngineOrder(
+  writer: { key: string; provider: string },
+  engines: EngineChoiceRow[],
+  opts: { contextSent?: boolean } = {}
+): string[] {
+  const usable = engines.filter((e) => e.enabled && !e.removed_at && e.key !== writer.key && (!opts.contextSent || e.allow_context === true));
   const other = usable.filter((e) => e.provider !== writer.provider).map((e) => e.key);
   const same = usable.filter((e) => e.provider === writer.provider).map((e) => e.key);
   return [...new Set([...other, ...same, writer.key])];

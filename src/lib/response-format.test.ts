@@ -19,6 +19,7 @@ import {
   withFormatColumn,
   worstOption,
   type ResponseFormat,
+  newQuestionFormat,
 } from "./response-format";
 import { gradeMcq } from "./answer-key";
 import { publishChecks } from "./publish-checks";
@@ -76,8 +77,18 @@ describe("answer encoding", () => {
   it("never lets one option be both most and least effective", () => {
     const a = pickBestWorst("", "best", "B");
     const b = pickBestWorst(a, "worst", "B");
-    expect(parseBestWorst(b)).toEqual({ best: null, worst: "B" });
+    expect(parseBestWorst(b)).toEqual({ best: "B", worst: null });
     expect(pickBestWorst("best=A,worst=D", "best", "C")).toBe("best=C,worst=D");
+  });
+
+  it("never clears the other pick silently (arrow keys through the best picks)", () => {
+    // Moving best down A -> B -> C while worst is C: C is refused, worst stays.
+    let v = "best=A,worst=C";
+    v = pickBestWorst(v, "best", "B");
+    expect(v).toBe("best=B,worst=C");
+    v = pickBestWorst(v, "best", "C");
+    expect(v).toBe("best=B,worst=C");
+    expect(pickBestWorst("best=B,worst=C", "worst", "B")).toBe("best=B,worst=C");
   });
 });
 
@@ -126,6 +137,15 @@ describe("grading", () => {
   });
   it("rate_all: the same rating on every option scores 0", () => {
     for (const r of [1, 2, 3, 4]) expect(gradeResponse("rate_all", graded, `A=${r},B=${r},C=${r},D=${r}`)).toBe(0);
+  });
+  it("rate_all: leaving options blank and rating the rest the same also scores 0", () => {
+    // Before the fix "A=2,B=2,C=2" earned 25 from the distance part.
+    expect(gradeResponse("rate_all", graded, "A=2,B=2,C=2")).toBe(0);
+    expect(gradeResponse("rate_all", graded, "B=4,C=4")).toBe(0);
+    // One rating alone is not a pattern: it keeps its distance credit.
+    expect(gradeResponse("rate_all", graded, "B=4")).toBe(13);
+    // Two different ratings with one blank still earn distance credit.
+    expect(gradeResponse("rate_all", graded, "A=1,B=4,C=3")).toBe(38);
   });
   it("rate_all: the right order one step off scores well; a reversed answer near nothing", () => {
     // distance 1 -> 66.7; pearson((2,3,4,2),(1,4,3,1)) = 0.754 -> 75.4.
@@ -275,5 +295,23 @@ describe("generation with formats", () => {
     expect(rate).toContain(formatRules("rate_all"));
     expect(rate).toContain("counterproductive");
     expect(systemInstructions(3, { ...options, answerFormat: "best_worst" })).toContain(formatRules("best_worst"));
+  });
+});
+
+describe("the format of a hand-added question", () => {
+  it("uses the format the draft was generated with", () => {
+    expect(newQuestionFormat({ chosen: "single", level: "manager", existing: ["rate_all"] })).toBe("single");
+    expect(newQuestionFormat({ chosen: "best_worst", level: "c_level" })).toBe("best_worst");
+  });
+  it("else the most common format among the draft's multiple-choice questions", () => {
+    expect(newQuestionFormat({ chosen: undefined, level: "manager", existing: [null, null, "rate_all"] })).toBe("single");
+    expect(newQuestionFormat({ level: null, existing: ["best_worst", "best_worst", "rate_all"] })).toBe("best_worst");
+    // A tie goes to the level's default.
+    expect(newQuestionFormat({ level: "entry", existing: ["rate_all", "best_worst"] })).toBe("best_worst");
+  });
+  it("else the level's default, and Pick the best only when nothing is known", () => {
+    expect(newQuestionFormat({ level: "entry", existing: [] })).toBe("best_worst");
+    expect(newQuestionFormat({ level: "director" })).toBe("rate_all");
+    expect(newQuestionFormat({ chosen: "nonsense", level: null, existing: [] })).toBe("single");
   });
 });

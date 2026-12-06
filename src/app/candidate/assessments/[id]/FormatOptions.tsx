@@ -14,6 +14,9 @@ type Option = { key: string; text: string };
 type Text = Dict["candidate"]["exam"];
 type LangAttr = { lang?: string };
 
+// The id of an option's text, so each control can point screen readers to it.
+const optionTextId = (questionId: string, key: string) => `opt_${questionId}_${key}`;
+
 export function RateAllOptions({
   questionId,
   options,
@@ -52,7 +55,7 @@ export function RateAllOptions({
                 <span aria-hidden className="grid h-9 w-9 shrink-0 place-items-center rounded-full bg-background text-sm font-bold text-foreground ring-1 ring-inset ring-line">
                   {opt.key}
                 </span>
-                <span className="text-base leading-snug text-foreground" {...contentLangAttr}>
+                <span id={optionTextId(questionId, opt.key)} className="text-base leading-snug text-foreground" {...contentLangAttr}>
                   {opt.text}
                 </span>
               </div>
@@ -74,6 +77,8 @@ export function RateAllOptions({
                         disabled={disabled}
                         onChange={() => onChange(setRating(value, opt.key, n))}
                         aria-label={`${fillText(text.ratingAria, { key: opt.key })}: ${n}, ${labels[n]}`}
+                        // The option text is read with each rating.
+                        aria-describedby={optionTextId(questionId, opt.key)}
                         className="sr-only"
                       />
                       <span aria-hidden className="tabular-nums">{n}</span>
@@ -113,10 +118,10 @@ export function BestWorstOptions({
   contentLangAttr: LangAttr;
 }) {
   const bw = parseBestWorst(value);
-  const pill = (selected: boolean, tone: "best" | "worst") =>
+  const pill = (selected: boolean, tone: "best" | "worst", blocked: boolean) =>
     `inline-flex min-h-11 items-center justify-center rounded-md px-3 text-sm font-semibold ring-1 ring-inset transition-colors has-[:focus-visible]:ring-[3px] has-[:focus-visible]:ring-accent ${
-      disabled ? "cursor-not-allowed" : "cursor-pointer"
-    } ${
+      disabled || blocked ? "cursor-not-allowed" : "cursor-pointer"
+    } ${blocked ? "opacity-40" : ""} ${
       selected
         ? tone === "best"
           ? "bg-brand text-on-primary ring-brand"
@@ -127,11 +132,14 @@ export function BestWorstOptions({
     <div>
       <p className="mb-4 text-base font-medium text-foreground">{text.formatBestWorst}</p>
       {/* Two radio groups (name best_ and worst_) share the option rows. The
-          same option cannot be both: pickBestWorst clears the other pick. */}
+          same option cannot be both: the control for the option that holds
+          the other pick is disabled (arrow keys skip it), so moving one pick
+          never clears the other. */}
       <div className="space-y-3">
         {options.map((opt) => {
           const isBest = bw.best === opt.key;
           const isWorst = bw.worst === opt.key;
+          const textId = optionTextId(questionId, opt.key);
           return (
             <div
               key={opt.key}
@@ -141,33 +149,35 @@ export function BestWorstOptions({
                 <span aria-hidden className="grid h-9 w-9 shrink-0 place-items-center rounded-full bg-background text-sm font-bold text-foreground ring-1 ring-inset ring-line">
                   {opt.key}
                 </span>
-                <span className="text-base leading-snug text-foreground" {...contentLangAttr}>
+                <span id={textId} className="text-base leading-snug text-foreground" {...contentLangAttr}>
                   {opt.text}
                 </span>
               </div>
               <div className="mt-3 flex flex-wrap gap-2 sm:pl-[3.25rem]">
-                <label className={pill(isBest, "best")}>
+                <label className={pill(isBest, "best", isWorst)}>
                   <input
                     type="radio"
                     name={`best_${questionId}`}
                     value={opt.key}
                     checked={isBest}
-                    disabled={disabled}
+                    disabled={disabled || isWorst}
                     onChange={() => onChange(pickBestWorst(value, "best", opt.key))}
-                    aria-label={`${fillText(text.mostEffectiveAria, { n: questionNumber })}: ${opt.key}`}
+                    aria-label={`${fillText(text.mostEffectiveAria, { n: questionNumber })}: ${opt.key}${isWorst ? `, ${text.pickedAsLeast}` : ""}`}
+                    aria-describedby={textId}
                     className="sr-only"
                   />
                   <span aria-hidden>{text.mostEffective}</span>
                 </label>
-                <label className={pill(isWorst, "worst")}>
+                <label className={pill(isWorst, "worst", isBest)}>
                   <input
                     type="radio"
                     name={`worst_${questionId}`}
                     value={opt.key}
                     checked={isWorst}
-                    disabled={disabled}
+                    disabled={disabled || isBest}
                     onChange={() => onChange(pickBestWorst(value, "worst", opt.key))}
-                    aria-label={`${fillText(text.leastEffectiveAria, { n: questionNumber })}: ${opt.key}`}
+                    aria-label={`${fillText(text.leastEffectiveAria, { n: questionNumber })}: ${opt.key}${isBest ? `, ${text.pickedAsMost}` : ""}`}
+                    aria-describedby={textId}
                     className="sr-only"
                   />
                   <span aria-hidden>{text.leastEffective}</span>

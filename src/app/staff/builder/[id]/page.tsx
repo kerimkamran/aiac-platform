@@ -33,9 +33,9 @@ import { DIFFICULTY_INFO, resolveDifficulty } from "@/lib/difficulty";
 import { buttonClass } from "@/components/ui/Button";
 import { SubmitButton } from "@/components/ui/SubmitButton";
 import { AnswerKeyList, OptionRowsFields, ResponseFormatField } from "./AnswerKey";
-import { RESPONSE_FORMAT_LABELS, responseFormatOf } from "@/lib/response-format";
+import { newQuestionFormat, RESPONSE_FORMAT_LABELS, responseFormatOf } from "@/lib/response-format";
 import type { KeyOption } from "@/lib/answer-key";
-import { criticResultOf, flaggedCount } from "@/lib/critic";
+import { criticResultOf, editedCount, flaggedCount } from "@/lib/critic";
 import { CriticBadge } from "./CriticBadge";
 import { suggestedTimeMinutes, timedQuestionFromRow } from "@/lib/time-estimate";
 
@@ -149,7 +149,17 @@ export default async function BuilderDetailPage({
       questions: (s.questions || []) as unknown as CheckQuestion[],
     })),
   });
+  // A hand-added question starts in the draft's own answer format (Batch 38).
+  const addFormat = newQuestionFormat({
+    chosen: (briefRun?.context_snapshot as { answerFormat?: unknown } | null)?.answerFormat,
+    level: briefLevel,
+    existing: (sections || [])
+      .flatMap((s) => (s.questions || []) as { question_type?: string; response_format?: unknown }[])
+      .filter((q) => q.question_type === "mcq")
+      .map((q) => q.response_format),
+  });
   const flagged = flaggedCount((sections || []).flatMap((s) => (s.questions || []) as { quality?: unknown }[]));
+  const editedAfterFlag = editedCount((sections || []).flatMap((s) => (s.questions || []) as { quality?: unknown }[]));
   // Batch 40: the suggested time from the current questions. A draft whose
   // limit nobody set by hand already follows it; otherwise it is shown next
   // to the limit for the reviewer to take or leave.
@@ -193,6 +203,7 @@ export default async function BuilderDetailPage({
             checks={publishChecks}
             aiDraft={!!assessment.generated_by}
             flagged={flagged}
+            edited={editedAfterFlag}
             action={publishAssessment.bind(null, id)}
           />
         )}
@@ -275,7 +286,7 @@ export default async function BuilderDetailPage({
                   : "This draft follows it while questions change. Type another limit to set your own."}
             </p>
           </form>
-          {suggestedMinutes !== timeLimitMinutes && !locked && assessment.status !== "archived" && (
+          {questionCount > 0 && suggestedMinutes !== timeLimitMinutes && !locked && assessment.status !== "archived" && (
             <form action={applySuggestedTime.bind(null, id)} className="mt-3">
               <SubmitButton variant="secondary" pendingLabel="Saving…">{`Use the suggested ${suggestedMinutes} min`}</SubmitButton>
             </form>
@@ -579,7 +590,7 @@ export default async function BuilderDetailPage({
                     <details>
                       <summary className="cursor-pointer text-xs font-semibold text-accent-dark list-none">Multiple choice: options and answer key</summary>
                       <div className="mt-2 space-y-3">
-                        <ResponseFormatField idPrefix={`add-${section.id}`} />
+                        <ResponseFormatField idPrefix={`add-${section.id}`} value={addFormat} />
                         <OptionRowsFields idPrefix={`add-${section.id}`} />
                       </div>
                     </details>

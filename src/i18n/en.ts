@@ -467,8 +467,10 @@ export const en = {
       leastEffective: "Least effective",
       mostEffectiveAria: "Most effective response for question {n}",
       leastEffectiveAria: "Least effective response for question {n}",
-      hintRateAll: "Rate every response, press F to flag, Enter for next, arrow keys to move between questions.",
-      hintBestWorst: "Choose one most effective and one least effective response, press F to flag, Enter for next, arrow keys to move between questions.",
+      hintRateAll: "Rate every response. Arrow keys change a rating, Tab moves to the next response, F flags, Enter goes to the next question.",
+      hintBestWorst: "Choose one most effective and one least effective response; one response can't be both. Arrow keys change a choice, Tab moves between the two choices, F flags, Enter goes to the next question.",
+      pickedAsMost: "already chosen as most effective",
+      pickedAsLeast: "already chosen as least effective",
     },
     submitted: {
       expiredTitle: "Time ran out. Your answers are in.",
@@ -633,7 +635,7 @@ export const en = {
       },
       disclosureTitle: "How scores are calculated:",
       disclosureBody:
-        "Multiple-choice questions are scored from a graded answer key: the best option earns full points, an acceptable one partial credit, a weak one nothing. Where candidates rate every option, each rating earns credit by how close it is to the key and the ratings must follow the key's order (the same rating for every option scores zero); where they pick the most and least effective, each pick is half the item. Free-text answers are graded by an AI model against the competency's own behavioural indicators, with a written rationale for each score — falling back to a length/structure heuristic only if no scoring engine is configured. Either way, low-confidence scores are flagged for human review; read the written answers and rationale yourself before deciding.",
+        "Multiple-choice questions are scored from a graded answer key: the best option earns full points, an acceptable one partial credit, a weak one nothing. Where candidates rate every option, each rating earns credit by how close it is to the key and the ratings must follow the key's order (giving every rated option the same rating scores zero); where they pick the most and least effective, each pick is half the item. Free-text answers are graded by an AI model against the competency's own behavioural indicators, with a written rationale for each score — falling back to a length/structure heuristic only if no scoring engine is configured. Either way, low-confidence scores are flagged for human review; read the written answers and rationale yourself before deciding.",
       evidenceTitle: "Response evidence",
       evidenceIntro: "What the candidate actually answered, with the AI's score and rationale for each — read this before the summary below.",
       checked: "{n} of {total} answers checked",

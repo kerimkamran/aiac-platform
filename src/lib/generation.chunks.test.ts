@@ -12,6 +12,7 @@ import {
   questionsPerCompetencyFor,
   RETRY_MARGIN_MS,
   retryTimeoutMs,
+  POST_GENERATION_RESERVE_MS,
   runChunkedGeneration,
   shapeGenerated,
   type CompetencyForPrompt,
@@ -221,6 +222,34 @@ describe("chunking and merge", () => {
     expect(call.mock.calls[0][1]).toBeUndefined();
     expect(call.mock.calls[1][1]).toEqual({ timeoutMs: retryTimeoutMs(100_000) });
     expect(100_000 + call.mock.calls[1][1]!.timeoutMs! + RETRY_MARGIN_MS).toBeLessThan(PAGE_MAX_DURATION_MS);
+  });
+
+  it("keeps the reserve for saving free of retries", () => {
+    for (let elapsed = 0; elapsed <= PAGE_MAX_DURATION_MS; elapsed += 5_000) {
+      const t = retryTimeoutMs(elapsed, POST_GENERATION_RESERVE_MS);
+      if (t !== null) expect(elapsed + t + POST_GENERATION_RESERVE_MS + RETRY_MARGIN_MS).toBeLessThan(PAGE_MAX_DURATION_MS);
+    }
+    expect(retryTimeoutMs(100_000, POST_GENERATION_RESERVE_MS)).toBe(retryTimeoutMs(100_000)! - POST_GENERATION_RESERVE_MS);
+  });
+
+  it("counts time spent before generation (startedAt) and the reserve", async () => {
+    let clock = 50_000;
+    const call = vi.fn(async (chunk: CompetencyForPrompt[], opts?: { timeoutMs?: number }) => {
+      void opts;
+      clock += 100_000;
+      return { text: modelJson(chunk.map((c) => c.code), 2), usage };
+    });
+    const elapsedSeen: number[] = [];
+    const reserves: number[] = [];
+    await runChunkedGeneration(call, [comp("A")], 3, () => clock, "single", async (_a, ctx) => {
+      elapsedSeen.push(ctx.elapsedMs());
+      reserves.push(ctx.reserveMs);
+      return null;
+    }, { startedAt: 0, reserveMs: POST_GENERATION_RESERVE_MS });
+    // The retry started 150 s into the request, not 100 s into generation.
+    expect(call.mock.calls[1][1]).toEqual({ timeoutMs: retryTimeoutMs(150_000, POST_GENERATION_RESERVE_MS) });
+    expect(elapsedSeen[0]).toBe(clock);
+    expect(reserves[0]).toBe(POST_GENERATION_RESERVE_MS);
   });
 
   it("skips the retry when the first call used up the time", async () => {
