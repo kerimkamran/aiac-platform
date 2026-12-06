@@ -6,6 +6,7 @@ import { requireRole, STAFF_ROLES } from "@/lib/authz";
 import { PublishChecklist } from "../PublishChecklist";
 import { publishAssessment } from "../../actions";
 import { publishChecks, type CheckQuestion } from "@/lib/publish-checks";
+import { flaggedCount } from "@/lib/critic";
 import { RATING_VALUES, responseFormatOf } from "@/lib/response-format";
 import { en } from "@/i18n/en";
 
@@ -49,6 +50,8 @@ export default async function AssessmentPreviewPage({ params }: { params: Promis
       questions: (s.questions || []) as unknown as CheckQuestion[],
     })),
   });
+
+  const flagged = flaggedCount((sections || []).flatMap((s) => (s.questions || []) as { quality?: unknown }[]));
 
   return (
     <div className="p-6 lg:p-10 max-w-3xl mx-auto">
@@ -142,7 +145,7 @@ export default async function AssessmentPreviewPage({ params }: { params: Promis
             <p className="text-sm font-bold text-foreground">Ready to publish?</p>
             <p className="text-xs text-muted mt-0.5">Check the same list the builder uses before candidates can see this.</p>
           </div>
-          <PublishChecklist title={assessment.title} checks={checks} aiDraft={!!assessment.generated_by} action={publishAssessment.bind(null, id)} />
+          <PublishChecklist title={assessment.title} checks={checks} aiDraft={!!assessment.generated_by} flagged={flagged} action={publishAssessment.bind(null, id)} />
         </Card>
       )}
     </div>

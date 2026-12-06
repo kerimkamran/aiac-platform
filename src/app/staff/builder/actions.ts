@@ -6,7 +6,7 @@ import { logAudit, requireRole, requireStaff } from "@/lib/authz";
 import { redirect } from "next/navigation";
 import { revalidatePath } from "next/cache";
 import { assertCanGenerate, AiPolicyError, loadAiPolicy, type AiPolicy } from "@/lib/ai-policy";
-import type { EngineKey } from "@/lib/ai-engine";
+import { callEngine, type EngineKey } from "@/lib/ai-engine";
 import { isEngineKey } from "@/lib/engine-rules";
 import { loadEngineConfig, type LoadedEngine } from "@/lib/engine-config";
 import {
@@ -28,6 +28,20 @@ import { parseOptionForm, toStoredOptions, type KeyOption } from "@/lib/answer-k
 import { formatKeyProblem, resolveFormat, responseFormatOf, withFormatColumn, RESPONSE_FORMAT_LABELS, type ResponseFormat } from "@/lib/response-format";
 import { LEVELS, isLevelKey, includesLeadership, levelLabelFor, type LevelKey } from "@/lib/levels";
 import { isDifficulty, resolveDifficulty, type Difficulty } from "@/lib/difficulty";
+import {
+  BUILDER_PAGE_MAX_DURATION_MS,
+  criticEngineOrder,
+  criticSummary,
+  flaggedCount,
+  mergeCriticStats,
+  qualityAfterEdit,
+  runCriticPass,
+  withQualityColumn,
+  type CriticCall,
+  type CriticStats,
+  type EngineChoiceRow,
+} from "@/lib/critic";
+import type { ChunkHook, GeneratedQuestion } from "@/lib/generation";
 
 export type AssessmentPurpose = "hiring" | "promotion" | "development";
 
@@ -167,12 +181,14 @@ export async function publishAssessment(assessmentId: string, formData?: FormDat
   await requireStaff();
   const supabase = await createClient();
   const reviewed = formData?.get("reviewed") === "on";
+  const acceptedFlagged = formData?.get("accept_flagged") === "on";
 
   // At least 3 questions per competency section (quality standard). Checked
   // here before the database publish, which does not know this rule.
+  // questions(*) so the read works before and after 0034 adds quality.
   const { data: sections } = await supabase
     .from("assessment_sections")
-    .select("title, competency_id, questions(id)")
+    .select("title, competency_id, questions(*)")
     .eq("assessment_id", assessmentId);
   const problems = sectionMinimumProblems(
     (sections || []).map((s) => ({ title: s.title, competency_id: s.competency_id, questionCount: ((s.questions as unknown[]) || []).length }))
@@ -181,9 +197,30 @@ export async function publishAssessment(assessmentId: string, formData?: FormDat
     redirect(`/staff/builder/${assessmentId}?error=` + encodeURIComponent(problems.join(" ")));
   }
 
+  // Critic flags (Batch 39) do not block publishing, but the reviewer must
+  // confirm they looked at every question the AI could guess.
+  const flagged = flaggedCount((sections || []).flatMap((s) => ((s.questions as { quality?: unknown }[]) || [])));
+  if (flagged > 0 && !acceptedFlagged) {
+    redirect(
+      `/staff/builder/${assessmentId}?error=` +
+        encodeURIComponent(
+          `${flagged} question${flagged === 1 ? " is" : "s are"} still marked "AI guessed this". Tick the box to confirm you checked ${flagged === 1 ? "it" : "them"}, or fix ${flagged === 1 ? "it" : "them"} first.`
+        )
+    );
+  }
+
   const { error } = await supabase.rpc("publish_assessment", { p_assessment_id: assessmentId, p_reviewed: reviewed });
   if (error) {
     redirect(`/staff/builder/${assessmentId}?error=` + encodeURIComponent(error.message));
+  }
+  if (flagged > 0) {
+    await logAudit({
+      module: "assessments",
+      action: "published_with_guessable_questions",
+      targetType: "assessment",
+      targetId: assessmentId,
+      details: { flagged },
+    });
   }
   revalidatePath(`/staff/builder/${assessmentId}`);
   revalidatePath("/staff/builder");
@@ -285,7 +322,8 @@ async function startGenerationRun(
       target_level: run.level,
       // v3: real dilemmas and the difficulty dial (Batch 37).
       // v4: rate-every-option and best-and-worst formats (Batch 38).
-      prompt_version: "v4-formats",
+      // v5: critic guessability check and rewrite (Batch 39).
+      prompt_version: "v5-critic",
       context_snapshot: run.contextSnapshot,
     })
     .select("id")
@@ -333,6 +371,84 @@ async function loadEngine(
     );
   }
   return loaded;
+}
+
+// The critic engine (Batch 39): an enabled engine with a key from a different
+// provider than the writer where possible (the same family shares blind
+// spots), else another engine, else the writer itself. Read with the server
+// key; the caller already checked that this person may use AI.
+async function loadCriticEngine(writer: LoadedEngine): Promise<{ engine: LoadedEngine; sameAsWriter: boolean }> {
+  const admin = createAdminClient();
+  if (!admin) return { engine: writer, sameAsWriter: true };
+  try {
+    const { data } = await admin.from("generation_engines").select("key, provider, enabled, removed_at");
+    const order = criticEngineOrder(writer.config, (data || []) as EngineChoiceRow[]);
+    // At most three other engines are tried, so a long list costs little.
+    for (const key of order.filter((k) => k !== writer.config.key).slice(0, 3)) {
+      const loaded = await loadEngineConfig(admin, key);
+      if (loaded) return { engine: loaded, sameAsWriter: false };
+    }
+  } catch {
+    // Fall back to the writer.
+  }
+  return { engine: writer, sameAsWriter: true };
+}
+
+// The critic's answer is a few short lines per item.
+const CRITIC_MAX_TOKENS = 8000;
+
+function engineCall(engine: LoadedEngine, maxTokens?: number): CriticCall {
+  return (system, user, timeoutMs) => callEngine(engine.config, engine.apiKey, system, user, { timeoutMs, ...(maxTokens ? { maxTokens } : {}) });
+}
+
+// What the run log keeps about the critic: counts and notes, never item text.
+function criticLog(stats: CriticStats, final: ReturnType<typeof criticSummary>, criticLabel: string, sameAsWriter: boolean) {
+  const add = (k: "inputTokens" | "outputTokens") => stats.usages.reduce((n, u) => n + (u[k] ?? 0), 0);
+  return {
+    engine: criticLabel,
+    sameAsWriter,
+    calls: stats.calls,
+    checked: stats.checked,
+    guessedFirstPass: stats.guessed,
+    rewritten: stats.rewritten,
+    fixedByRewrite: stats.fixed,
+    flagged: final.flagged,
+    unchecked: final.unchecked,
+    notes: stats.notes.slice(0, 5),
+    inputTokens: add("inputTokens"),
+    outputTokens: add("outputTokens"),
+  };
+}
+
+// Staff warnings after the critic pass.
+function criticWarnings(final: ReturnType<typeof criticSummary>, notes: string[], criticLabel: string, sameAsWriter: boolean): string[] {
+  const out: string[] = [];
+  if (final.flagged > 0) {
+    out.push(
+      `The AI critic (${criticLabel}) could still find the intended answer of ${final.flagged} question${final.flagged === 1 ? "" : "s"} without the answer key. ${final.flagged === 1 ? "It is" : "They are"} marked "AI guessed this". Fix or accept ${final.flagged === 1 ? "it" : "them"} before publishing.`
+    );
+  }
+  if (final.unchecked > 0) {
+    out.push(`${final.unchecked} multiple-choice question${final.unchecked === 1 ? " was" : "s were"} not checked by the AI critic. ${notes.join(" ")}`.trim());
+  }
+  if (sameAsWriter && final.checked > 0) {
+    out.push("The AI critic used the same engine that wrote the questions (no other engine is switched on), so it may share the writer's blind spots.");
+  }
+  return out;
+}
+
+// Updates one question, adding quality only when there is a value. If the
+// database has no quality column yet (0034 not run), it saves without it.
+async function updateQuestionRow(
+  supabase: Awaited<ReturnType<typeof createClient>>,
+  questionId: string,
+  values: Record<string, unknown>,
+  quality: unknown
+) {
+  if (quality === undefined) return supabase.from("questions").update(values).eq("id", questionId);
+  const first = await supabase.from("questions").update({ ...values, quality }).eq("id", questionId);
+  if (first.error && /quality/i.test(first.error.message)) return supabase.from("questions").update(values).eq("id", questionId);
+  return first;
 }
 
 // Takes competency rows the caller already fetched (avoids a second round trip
@@ -447,12 +563,19 @@ async function insertGeneratedAssessment(
           weight: 1,
           sequence: qi + 1,
           response_format: q.type === "mcq" ? responseFormatOf(q.format) : "single",
+          // Critic result (Batch 39), staff only.
+          quality: q.quality ?? null,
         };
       });
     });
 
     if (questionRowsToInsert.length > 0) {
-      const { error: questionsError } = await supabase.from("questions").insert(withFormatColumn(questionRowsToInsert));
+      const rows = withQualityColumn(withFormatColumn(questionRowsToInsert));
+      let { error: questionsError } = await supabase.from("questions").insert(rows);
+      // Before 0034 there is no quality column: save the questions without it.
+      if (questionsError && /quality/i.test(questionsError.message) && rows.some((r) => "quality" in r)) {
+        ({ error: questionsError } = await supabase.from("questions").insert(withQualityColumn(withFormatColumn(questionRowsToInsert.map((r) => ({ ...r, quality: null }))))));
+      }
       if (questionsError) throw new Error(questionsError.message || "Failed to create the assessment's questions.");
     }
   } catch (e) {
@@ -650,6 +773,20 @@ export async function generateDraft(input: DraftInput): Promise<DraftResult> {
     });
 
     const competencies = await loadCompetenciesForPrompt(supabase, levelComps);
+    // Critic guessability check (Batch 39): after each chunk, a different
+    // engine where possible tries to find the key without seeing it; guessed
+    // items get one batched rewrite by the writer if the time allows.
+    const critic = await loadCriticEngine(engine);
+    const afterChunk: ChunkHook = (chunk, ctx) =>
+      runCriticPass(
+        chunk.sections.flatMap((s) => s.questions),
+        {
+          critic: engineCall(critic.engine, CRITIC_MAX_TOKENS),
+          criticLabel: critic.engine.config.label,
+          rewrite: engineCall(engine),
+          elapsedMs: ctx.elapsedMs,
+        }
+      );
     const result = await generateAssessmentContent(engine.config, engine.apiKey, competencies, {
       language: input.language,
       level: input.level,
@@ -661,7 +798,9 @@ export async function generateDraft(input: DraftInput): Promise<DraftResult> {
       answerFormat,
       position: { title },
       context: contextItems,
-    });
+    }, afterChunk);
+    const criticStats = mergeCriticStats(result.critic ?? []);
+    const criticFinal = criticSummary(result.assessment.sections.flatMap((s) => s.questions));
     if (result.report.droppedQuestions > 0) {
       warnings.push(`${result.report.droppedQuestions} question(s) were rejected as invalid and left out.`);
     }
@@ -678,6 +817,7 @@ export async function generateDraft(input: DraftInput): Promise<DraftResult> {
     if (noMcq.length > 0) {
       warnings.push(`No multiple-choice question came back for: ${noMcq.map(nameOf).join(", ")}. Consider adding one to each.`);
     }
+    warnings.push(...criticWarnings(criticFinal, criticStats.notes, critic.engine.config.label, critic.sameAsWriter));
 
     const newId = await insertGeneratedAssessment(supabase, {
       title: draftTitle,
@@ -702,6 +842,7 @@ export async function generateDraft(input: DraftInput): Promise<DraftResult> {
         difficulty,
         answerFormat,
         short: (result.report.shortCompetencies ?? []).map((c) => c.code),
+        critic: criticLog(criticStats, criticFinal, critic.engine.config.label, critic.sameAsWriter),
       },
     });
     revalidatePath("/staff/builder");
@@ -960,6 +1101,7 @@ export async function duplicateAssessment(assessmentId: string) {
       weight: number;
       sequence: number;
       response_format?: string | null;
+      quality?: unknown;
     }[]).map((q) => ({
       section_id: newSection.id,
       question_type: q.question_type,
@@ -969,9 +1111,11 @@ export async function duplicateAssessment(assessmentId: string) {
       weight: q.weight,
       sequence: q.sequence,
       response_format: q.response_format,
+      // The critic result describes the same text, so it travels with it.
+      quality: q.quality ?? null,
     }));
     if (qs.length > 0) {
-      const { error: qErr } = await supabase.from("questions").insert(withFormatColumn(qs));
+      const { error: qErr } = await supabase.from("questions").insert(withQualityColumn(withFormatColumn(qs)));
       if (qErr) return abandonCopy(qErr.message);
     }
   }
@@ -1060,11 +1204,20 @@ export async function updateQuestion(questionId: string, assessmentId: string, f
     if (formatProblem) fail(`${RESPONSE_FORMAT_LABELS[format]}: this question ${formatProblem}.`);
   }
 
-  const { error } = await supabase
-    .from("questions")
+  // A critic flag (Batch 39) describes the old wording: once staff change the
+  // text, a guessed item is marked "edited" instead of "AI guessed this".
+  const oldTexts = JSON.stringify([question.prompt, ((question.options || []) as KeyOption[]).map((o) => o.text)]);
+  const newTexts = JSON.stringify([prompt, (options || []).map((o) => o.text)]);
+  const storedQuality = (question as { quality?: unknown }).quality;
+  const nextQuality = storedQuality ? qualityAfterEdit(storedQuality, oldTexts !== newTexts) : null;
+
+  const { error } = await updateQuestionRow(
+    supabase,
+    questionId,
     // The format is written only when it is or was something other than 'single'.
-    .update({ prompt, options, ...(format !== "single" || before !== "single" ? { response_format: format } : {}) })
-    .eq("id", questionId);
+    { prompt, options, ...(format !== "single" || before !== "single" ? { response_format: format } : {}) },
+    nextQuality ?? undefined
+  );
   if (error) fail(error.message);
 
   revalidatePath(back);
@@ -1074,6 +1227,8 @@ export async function updateQuestion(questionId: string, assessmentId: string, f
 // Replaces one question with a new one for the same competency and level. The
 // reviewer's note shapes the scenario only; it cannot change the answer format.
 export async function regenerateOneQuestion(questionId: string, assessmentId: string, formData: FormData) {
+  // The critic check runs only if it still fits in this page's time limit.
+  const startedAt = Date.now();
   const profile = await requireStaff();
   const supabase = await createClient();
   const back = `/staff/builder/${assessmentId}`;
@@ -1128,6 +1283,7 @@ export async function regenerateOneQuestion(questionId: string, assessmentId: st
     contextSnapshot: { purpose: "regenerate_question", contextSent: context.length > 0, items: context.map((c) => ({ label: c.label, chars: c.text.length })) },
   });
 
+  let guessedCue: string | null = null;
   try {
     const loadedEngine = engine as LoadedEngine;
     const result = await regenerateQuestion(loadedEngine.config, loadedEngine.apiKey, competency, {
@@ -1148,14 +1304,37 @@ export async function regenerateOneQuestion(questionId: string, assessmentId: st
       note,
     });
 
+    // Critic check on the replacement (Batch 39), flag only: no rewrite in a
+    // single regeneration, and skipped with a note when time is short.
+    let criticUsage: Record<string, unknown> | undefined;
+    const replaced: GeneratedQuestion = result.question;
+    if (replaced.type === "mcq") {
+      const critic = await loadCriticEngine(loadedEngine);
+      const stats = await runCriticPass([replaced], {
+        critic: engineCall(critic.engine, CRITIC_MAX_TOKENS),
+        criticLabel: critic.engine.config.label,
+        rewrite: null,
+        elapsedMs: () => Date.now() - startedAt,
+        pageMs: BUILDER_PAGE_MAX_DURATION_MS,
+      });
+      criticUsage = criticLog(stats, criticSummary([replaced]), critic.engine.config.label, critic.sameAsWriter);
+    }
+
     const newOptions =
-      result.question.type === "mcq" && result.question.options
-        ? toStoredOptions(result.question.options)
+      replaced.type === "mcq" && replaced.options
+        ? toStoredOptions(replaced.options)
         : null;
-    const { error } = await supabase.from("questions").update({ prompt: result.question.prompt, options: newOptions }).eq("id", question!.id);
+    // The old question's critic result goes with it (null for an open item).
+    const { error } = await updateQuestionRow(
+      supabase,
+      question!.id,
+      { prompt: replaced.prompt, options: newOptions },
+      "quality" in (question as object) || replaced.quality ? replaced.quality ?? null : undefined
+    );
     if (error) throw new Error(error.message);
 
-    await finishGenerationRun(supabase, runId, { assessmentId, usage: { ...result.usage } });
+    await finishGenerationRun(supabase, runId, { assessmentId, usage: { ...result.usage, ...(criticUsage ? { critic: criticUsage } : {}) } });
+    if (replaced.quality?.critic.status === "guessed") guessedCue = replaced.quality.critic.cue ?? "no cue named";
   } catch (e) {
     const message = e instanceof Error ? e.message : "The question couldn't be regenerated.";
     await finishGenerationRun(supabase, runId, { error: message });
@@ -1163,6 +1342,12 @@ export async function regenerateOneQuestion(questionId: string, assessmentId: st
   }
 
   revalidatePath(back);
+  if (guessedCue !== null) {
+    redirect(
+      `${back}?added=` +
+        encodeURIComponent(`Question replaced. The AI critic found its intended answer without the key (${guessedCue}), so it is marked "AI guessed this". Check it before publishing.`)
+    );
+  }
   redirect(`${back}?added=` + encodeURIComponent("Question replaced. Check it before publishing."));
 }
 
@@ -1209,6 +1394,7 @@ export async function createTranslatedVersion(assessmentId: string, formData: Fo
     sequence: number;
     competency_id: string | null;
     response_format?: string | null;
+    quality?: unknown;
   };
 
   const items: TranslationItem[] = [];
@@ -1316,11 +1502,13 @@ export async function createTranslatedVersion(assessmentId: string, formData: Fo
           weight: q.weight,
           sequence: q.sequence,
           response_format: q.response_format,
+          // Cues usually survive translation, so a critic flag stays.
+          quality: q.quality ?? null,
         };
       })
     );
     if (rows.length > 0) {
-      const { error: questionsError } = await supabase.from("questions").insert(withFormatColumn(rows));
+      const { error: questionsError } = await supabase.from("questions").insert(withQualityColumn(withFormatColumn(rows)));
       if (questionsError) throw new Error(questionsError.message);
     }
   } catch (e) {

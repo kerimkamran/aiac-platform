@@ -5,6 +5,7 @@
 
 import { answerKeyProblem } from "@/lib/answer-key";
 import { formatKeyProblem, responseFormatOf } from "@/lib/response-format";
+import { criticResultOf, flaggedCount } from "@/lib/critic";
 
 export type PublishCheck = { label: string; ok: boolean; blocking: boolean };
 
@@ -13,6 +14,8 @@ export type CheckQuestion = {
   options: { correct?: boolean; text: string; score?: number }[] | null;
   // Batch 38: missing or null = 'single'.
   response_format?: string | null;
+  // Batch 39: the critic result (questions.quality), staff only.
+  quality?: unknown;
 };
 export type CheckSection = {
   target_score: number | null;
@@ -53,6 +56,10 @@ export function publishChecks(input: { sections: CheckSection[] }): PublishCheck
     (q) => q.question_type === "mcq" && formatKeyProblem(responseFormatOf(q.response_format), q.options) !== null
   ).length;
   const thin = sections.filter((s) => s.competency_id && s.questions.length < MIN_QUESTIONS_PER_COMPETENCY_SECTION);
+  // Critic flags (Batch 39): a warning, never a block. The publish dialog
+  // asks the reviewer to confirm when any remain.
+  const flagged = flaggedCount(questions);
+  const criticRan = questions.some((q) => criticResultOf(q.quality) !== null);
 
   return [
     {
@@ -83,6 +90,18 @@ export function publishChecks(input: { sections: CheckSection[] }): PublishCheck
       ok: thin.length === 0,
       blocking: true,
     },
+    ...(criticRan
+      ? [
+          {
+            label:
+              flagged === 0
+                ? 'No question is marked "AI guessed this"'
+                : `${flagged} question${flagged === 1 ? " is" : "s are"} still marked "AI guessed this": the AI critic found the intended answer without the answer key`,
+            ok: flagged === 0,
+            blocking: false,
+          },
+        ]
+      : []),
     {
       label: "Every section has at least one question",
       ok: sections.every((s) => s.questions.length > 0),

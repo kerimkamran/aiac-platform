@@ -34,6 +34,8 @@ import { SubmitButton } from "@/components/ui/SubmitButton";
 import { AnswerKeyList, OptionRowsFields, ResponseFormatField } from "./AnswerKey";
 import { RESPONSE_FORMAT_LABELS, responseFormatOf } from "@/lib/response-format";
 import type { KeyOption } from "@/lib/answer-key";
+import { criticResultOf, flaggedCount } from "@/lib/critic";
+import { CriticBadge } from "./CriticBadge";
 
 const TOAST_SPECS: ToastSpec[] = [
   { param: "error", variant: "error" },
@@ -145,6 +147,7 @@ export default async function BuilderDetailPage({
       questions: (s.questions || []) as unknown as CheckQuestion[],
     })),
   });
+  const flagged = flaggedCount((sections || []).flatMap((s) => (s.questions || []) as { quality?: unknown }[]));
   const sourceLanguage = brief.content_language === "az" || brief.content_language === "ru" ? brief.content_language : "en";
   const translationTargets = (["az", "ru"] as const).filter((l) => l !== sourceLanguage);
   const addSectionWithId = addSection.bind(null, id);
@@ -178,6 +181,7 @@ export default async function BuilderDetailPage({
             title={assessment.title}
             checks={publishChecks}
             aiDraft={!!assessment.generated_by}
+            flagged={flagged}
             action={publishAssessment.bind(null, id)}
           />
         )}
@@ -333,6 +337,8 @@ export default async function BuilderDetailPage({
               sequence: number;
               // 0033; absent before the migration (then 'single').
               response_format?: string | null;
+              // 0034: the critic result, staff only.
+              quality?: unknown;
             }[]).sort((a, b) => a.sequence - b.sequence);
             return (
               <Card key={section.id} className="p-6">
@@ -455,6 +461,7 @@ export default async function BuilderDetailPage({
                           </form>
                         </div>
                       </div>
+                      <CriticBadge result={criticResultOf(q.quality)} />
                       {q.options && q.options.length > 0 && (
                         <AnswerKeyList options={q.options} format={q.question_type === "mcq" ? responseFormatOf(q.response_format) : "single"} />
                       )}

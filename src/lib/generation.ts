@@ -5,6 +5,7 @@ import { LEVELS, levelDemandLines, type LevelKey } from "@/lib/levels";
 import { DIFFICULTY_INFO, DIFFICULTY_RULES, resolveDifficulty, type Difficulty } from "@/lib/difficulty";
 import { FAILURE_TYPES, isFailureType, isValidOptionScore, MAX_OPTION_RATIONALE, type FailureType } from "@/lib/answer-key";
 import { formatKeyProblem, type ResponseFormat } from "@/lib/response-format";
+import type { CriticStats, QuestionQuality } from "@/lib/critic";
 
 export { extractJson };
 
@@ -33,6 +34,9 @@ export type GeneratedQuestion = {
   options?: GeneratedOption[];
   // Answer format of a multiple-choice item (Batch 38). Left out = "single".
   format?: ResponseFormat;
+  // The critic guessability check (Batch 39), set by runCriticPass. Staff
+  // only: stored in questions.quality.
+  quality?: QuestionQuality;
 };
 
 export type GeneratedSection = {
@@ -287,7 +291,7 @@ Generate exactly ${questionsPerCompetency} questions for EACH competency provide
 export const RUNNER_UP_RANGE = [50, 70] as const;
 export const WEAK_RANGE = [0, 30] as const;
 
-const OPTION_SHAPE = `{"text": string, "score": number, "failure_type"?: string, "rationale": string}`;
+export const OPTION_SHAPE = `{"text": string, "score": number, "failure_type"?: string, "rationale": string}`;
 
 export const GRADED_KEY_RULES = `- For multiple-choice questions, write exactly 4 response options. Every option is something a competent manager might actually do and serves a legitimate goal in the case: no straw men, no absurd distractors. Every option, the best included, carries a real cost. Score every option from 0 to 100 as a graded answer key:
   - exactly one best option scores 100: the best balance of the two goals in conflict given the facts of this case, not the nicest, safest-sounding or most collaborative option;
@@ -637,9 +641,16 @@ export type GenerationResult = {
   calls: number;
   // The difficulty the draft was generated at (set by generateAssessmentContent).
   difficulty?: Difficulty;
+  // The critic pass over every chunk (Batch 39), when one ran.
+  critic?: CriticStats[];
 };
 
 type ChunkOutcome = { assessment: GeneratedAssessment; report: GenerationReport; usages: EngineUsage[]; calls: number };
+
+// Runs after a chunk is generated (the critic pass, Batch 39). It gets the
+// chunk's questions and the time since generation began. It must not throw;
+// runChunkedGeneration also catches, so a failing hook never loses a chunk.
+export type ChunkHook = (assessment: GeneratedAssessment, ctx: { elapsedMs: () => number }) => Promise<CriticStats | null>;
 
 // A chunk is "short" when any of its competencies has fewer than three usable
 // items or no multiple-choice item. Short and failed chunks get one retry.
@@ -704,7 +715,8 @@ export async function generateAssessmentContent(
   engine: EngineConfig,
   apiKey: string,
   competencies: CompetencyForPrompt[],
-  options: GenerationOptions
+  options: GenerationOptions,
+  afterChunk?: ChunkHook
 ): Promise<GenerationResult> {
   if (competencies.length === 0) throw new Error("No competencies were selected for generation.");
 
@@ -715,7 +727,7 @@ export async function generateAssessmentContent(
   const call: ChunkCall = (chunk, callOptions) =>
     callEngine(engine, apiKey, system, buildUserPrompt(chunk, options), { timeoutMs: callOptions?.timeoutMs });
 
-  const result = await runChunkedGeneration(call, competencies, options.questionTotal, Date.now, options.answerFormat ?? "single");
+  const result = await runChunkedGeneration(call, competencies, options.questionTotal, Date.now, options.answerFormat ?? "single", afterChunk);
   return { ...result, difficulty: difficultyOf(options) };
 }
 
@@ -726,12 +738,25 @@ export async function runChunkedGeneration(
   competencies: CompetencyForPrompt[],
   questionTotal: number,
   now: () => number = Date.now,
-  format: ResponseFormat = "single"
+  format: ResponseFormat = "single",
+  afterChunk?: ChunkHook
 ): Promise<GenerationResult> {
   const startedAt = now();
   const retryTimeout = () => retryTimeoutMs(now() - startedAt);
   const chunks = chunkCompetencies(competencies);
-  const settled = await mapWithConcurrency(chunks, CHUNK_CONCURRENCY, (chunk) => generateChunk(call, chunk, retryTimeout, format));
+  const critic: CriticStats[] = [];
+  const settled = await mapWithConcurrency(chunks, CHUNK_CONCURRENCY, async (chunk) => {
+    const outcome = await generateChunk(call, chunk, retryTimeout, format);
+    if (afterChunk) {
+      try {
+        const stats = await afterChunk(outcome.assessment, { elapsedMs: () => now() - startedAt });
+        if (stats) critic.push(stats);
+      } catch {
+        // The critic never fails or shrinks a draft.
+      }
+    }
+    return outcome;
+  });
 
   const ok = settled.flatMap((r) => (r.status === "fulfilled" ? [r.value] : []));
   if (ok.length === 0) {
@@ -765,6 +790,7 @@ export async function runChunkedGeneration(
     report,
     usage: sumUsage(ok.flatMap((o) => o.usages)),
     calls: ok.reduce((n, o) => n + o.calls, 0) + settled.filter((r) => r.status === "rejected").length,
+    ...(afterChunk ? { critic } : {}),
   };
 }
 

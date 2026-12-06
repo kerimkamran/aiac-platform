@@ -11,17 +11,22 @@ export function PublishChecklist({
   title,
   checks,
   aiDraft,
+  flagged = 0,
   action,
 }: {
   title: string;
   checks: PublishCheck[];
   aiDraft: boolean;
+  // Questions still marked "AI guessed this" (Batch 39). Not a block: the
+  // reviewer confirms they checked them.
+  flagged?: number;
   action: (formData: FormData) => Promise<void>;
 }) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const [reviewed, setReviewed] = useState(false);
+  const [acceptedFlagged, setAcceptedFlagged] = useState(false);
   const blocked = checks.some((c) => c.blocking && !c.ok);
-  const canPublish = !blocked && (!aiDraft || reviewed);
+  const canPublish = !blocked && (!aiDraft || reviewed) && (flagged === 0 || acceptedFlagged);
 
   return (
     <>
@@ -59,6 +64,29 @@ export function PublishChecklist({
               </li>
             ))}
           </ul>
+
+          {flagged > 0 && (
+            <div className="rounded-xl bg-warning-soft px-4 py-3 space-y-2">
+              <p className="text-sm text-foreground">
+                <span className="font-semibold">
+                  {flagged} question{flagged === 1 ? " is" : "s are"} marked “AI guessed this”.
+                </span>{" "}
+                A second AI found the intended answer from surface cues, without seeing the answer key. Strong candidates may guess
+                {flagged === 1 ? " it" : " them"} the same way.
+              </p>
+              <label className="flex items-start gap-2.5 text-sm font-medium cursor-pointer">
+                <input
+                  type="checkbox"
+                  name="accept_flagged"
+                  required
+                  checked={acceptedFlagged}
+                  onChange={(e) => setAcceptedFlagged(e.target.checked)}
+                  className="mt-0.5 w-4 h-4 accent-[color:var(--brand)]"
+                />
+                I checked the flagged question{flagged === 1 ? "" : "s"} and accept {flagged === 1 ? "it" : "them"} as {flagged === 1 ? "it is" : "they are"}.
+              </label>
+            </div>
+          )}
 
           {aiDraft && (
             <label className="flex items-start gap-2.5 text-sm font-medium cursor-pointer">
