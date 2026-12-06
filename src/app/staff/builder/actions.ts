@@ -26,6 +26,7 @@ import { MAX_COMPETENCIES } from "./new/types";
 import { sectionMinimumProblems } from "@/lib/publish-checks";
 import { parseOptionForm, toStoredOptions, type KeyOption } from "@/lib/answer-key";
 import { LEVELS, isLevelKey, includesLeadership, levelLabelFor, type LevelKey } from "@/lib/levels";
+import { isDifficulty, resolveDifficulty, type Difficulty } from "@/lib/difficulty";
 
 export type AssessmentPurpose = "hiring" | "promotion" | "development";
 
@@ -275,7 +276,8 @@ async function startGenerationRun(
       batch_id: run.batchId,
       idempotency_key: run.idempotencyKey,
       target_level: run.level,
-      prompt_version: "v2-levels",
+      // v3: real dilemmas and the difficulty dial (Batch 37).
+      prompt_version: "v3-dilemmas",
       context_snapshot: run.contextSnapshot,
     })
     .select("id")
@@ -362,6 +364,7 @@ async function insertGeneratedAssessment(
     language: GenerationLanguage;
     vacancyTitle: string;
     level: LevelKey;
+    difficulty: Difficulty;
   }
 ) {
   const { data: org } = await supabase.from("organizations").select("id").limit(1).single();
@@ -387,6 +390,7 @@ async function insertGeneratedAssessment(
       content_language: params.language,
       vacancy_title: params.vacancyTitle,
       target_level: params.level,
+      difficulty: params.difficulty,
     })
     .select("id")
     .single();
@@ -462,6 +466,8 @@ export type DraftInput = {
   competencyIds: string[];
   length: AssessmentLength;
   mix: QuestionMix;
+  // The difficulty dial. Missing or unknown = the level's default.
+  difficulty?: Difficulty | null;
   engine: EngineKey | null;
   instructions: string;
   jobDescription: string;
@@ -532,6 +538,7 @@ export async function generateDraft(input: DraftInput): Promise<DraftResult> {
     }
   }
 
+  const difficulty = resolveDifficulty(input.difficulty, input.level);
   const levelLabel = levelLabelFor(input.level, input.language);
   const customTitle = (input.customTitle ?? "").trim().slice(0, 120);
   const draftTitle = customTitle || `${title} — ${levelLabel}`;
@@ -552,6 +559,7 @@ export async function generateDraft(input: DraftInput): Promise<DraftResult> {
           content_language: input.language,
           vacancy_title: title,
           target_level: input.level,
+          difficulty,
         })
         .select("id")
         .single();
@@ -600,6 +608,7 @@ export async function generateDraft(input: DraftInput): Promise<DraftResult> {
 
   const contextItems: ContextItem[] = prepared.items;
   const contextSnapshot = {
+    difficulty,
     contextSent: contextItems.length > 0,
     items: contextItems.map((c) => ({ label: c.label, chars: c.text.length })),
     trimmed: prepared.trimmed,
@@ -634,6 +643,7 @@ export async function generateDraft(input: DraftInput): Promise<DraftResult> {
       // The chosen Length is a floor: at least 3 items per competency.
       questionTotal: questionTotalFor(input.length, levelComps.length),
       mix: input.mix,
+      difficulty,
       position: { title },
       context: contextItems,
     });
@@ -666,6 +676,7 @@ export async function generateDraft(input: DraftInput): Promise<DraftResult> {
       language: input.language,
       vacancyTitle: title,
       level: input.level,
+      difficulty,
     });
     await finishGenerationRun(supabase, runId, {
       assessmentId: newId,
@@ -673,6 +684,7 @@ export async function generateDraft(input: DraftInput): Promise<DraftResult> {
         ...result.usage,
         dropped: result.report.droppedQuestions,
         calls: result.calls,
+        difficulty,
         short: (result.report.shortCompetencies ?? []).map((c) => c.code),
       },
     });
@@ -891,6 +903,7 @@ export async function duplicateAssessment(assessmentId: string) {
       // Level and job title carry over. An AI-generated source stays an
       // AI draft, so the copy still needs a reviewer before it can be published.
       target_level: source.target_level,
+      difficulty: isDifficulty(source.difficulty) ? source.difficulty : null,
       vacancy_title: source.vacancy_title,
       generated_by: source.generated_by,
       generated_at: source.generated_at,
@@ -1052,7 +1065,7 @@ export async function regenerateOneQuestion(questionId: string, assessmentId: st
     supabase.from("questions").select("id, question_type, prompt, competency_id").eq("id", questionId).maybeSingle(),
     supabase
       .from("assessments")
-      .select("id, title, description, target_level, purpose, content_language, vacancy_title, engine")
+      .select("id, title, description, target_level, difficulty, purpose, content_language, vacancy_title, engine")
       .eq("id", assessmentId)
       .maybeSingle(),
   ]);
@@ -1089,6 +1102,8 @@ export async function regenerateOneQuestion(questionId: string, assessmentId: st
     const result = await regenerateQuestion(loadedEngine.config, loadedEngine.apiKey, competency, {
       language,
       level,
+      // A replacement matches the draft's difficulty (null = the level's default).
+      difficulty: resolveDifficulty(assessment!.difficulty, level),
       purpose: normalizePurposeKey(assessment.purpose),
       questionTotal: 1,
       mix: "balanced",
@@ -1223,6 +1238,7 @@ export async function createTranslatedVersion(assessmentId: string, formData: Fo
       content_language: language,
       vacancy_title: src!.vacancy_title,
       target_level: src!.target_level,
+      difficulty: isDifficulty(src!.difficulty) ? src!.difficulty : null,
     })
     .select("id")
     .single();

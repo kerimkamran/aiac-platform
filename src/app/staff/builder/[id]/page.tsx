@@ -28,6 +28,7 @@ import { ConfirmSubmitButton } from "@/components/ConfirmSubmitButton";
 import { ToastFromParams, type ToastSpec } from "@/components/Toaster";
 import { InlineFormError } from "@/components/InlineFormError";
 import { LEVELS, isLevelKey } from "@/lib/levels";
+import { DIFFICULTY_INFO, resolveDifficulty } from "@/lib/difficulty";
 import { buttonClass } from "@/components/ui/Button";
 import { SubmitButton } from "@/components/ui/SubmitButton";
 import { AnswerKeyList, OptionRowsFields } from "./AnswerKey";
@@ -118,7 +119,7 @@ export default async function BuilderDetailPage({
 
   // The brief card: where this draft came from and what context the engine
   // was given. Counts and labels only; the context text is never shown here.
-  const brief = assessment as { target_level?: string | null; vacancy_title?: string | null; engine?: string | null; content_language?: string | null; generated_at?: string | null; generated_by?: string | null };
+  const brief = assessment as { target_level?: string | null; difficulty?: string | null; vacancy_title?: string | null; engine?: string | null; content_language?: string | null; generated_at?: string | null; generated_by?: string | null };
   const { data: briefRun } = await supabase
     .from("generation_runs")
     .select("context_snapshot, engine, created_at")
@@ -277,7 +278,9 @@ export default async function BuilderDetailPage({
           <div>
             <dt className="text-xs font-semibold text-muted">Level</dt>
             <dd className="font-medium text-foreground">
-              {briefLevel ? `${LEVELS[briefLevel].label} · pass mark ${LEVELS[briefLevel].passMark}%` : "Not set"}
+              {briefLevel
+                ? `${LEVELS[briefLevel].label} · pass mark ${LEVELS[briefLevel].passMark}% · ${DIFFICULTY_INFO[resolveDifficulty(brief.difficulty, briefLevel)].label} difficulty`
+                : "Not set"}
             </dd>
           </div>
           <div>

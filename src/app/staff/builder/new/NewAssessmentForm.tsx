@@ -12,6 +12,7 @@ import { MeasureCard } from "./MeasureCard";
 import { GenerationProgress } from "./GenerationProgress";
 import { questionTotalFor, type AssessmentLength, type GenerationLanguage, type QuestionMix } from "@/lib/generation";
 import type { EngineKey } from "@/lib/ai-engine";
+import { DIFFICULTY_INFO, defaultDifficultyFor, isDifficulty, type Difficulty } from "@/lib/difficulty";
 import { EMPTY_ROLE_CONTEXT, MAX_COMPETENCIES, type CatalogCompetency, type CatalogEngine, type Combo, type FamilyLink, type Job, type JobFamily, type OneOff, type RoleContext } from "./types";
 import { buttonClass } from "@/components/ui/Button";
 import { ProgressBar } from "@/components/ui";
@@ -44,6 +45,7 @@ type Saved = {
   language: GenerationLanguage;
   engine: EngineKey | "";
   customTitle?: string;
+  difficulty?: Difficulty | "";
 };
 
 function leadershipSeedIds(comps: CatalogCompetency[], alreadySelected: number): string[] {
@@ -97,6 +99,8 @@ export function NewAssessmentForm({
   const [language, setLanguage] = useState<GenerationLanguage>("en");
   const [engine, setEngine] = useState<EngineKey | "">("");
   const [customTitle, setCustomTitle] = useState("");
+  // "" = each draft follows its level's default difficulty.
+  const [difficulty, setDifficulty] = useState<Difficulty | "">("");
   // Leadership competencies are added once, when a manager-or-above level is
   // first chosen, so the form starts with room for them. After that the
   // reviewer's own choices are never changed.
@@ -133,6 +137,7 @@ export function NewAssessmentForm({
         if (saved.language) setLanguage(saved.language);
         if (saved.engine !== undefined) setEngine(saved.engine);
         if (saved.customTitle) setCustomTitle(saved.customTitle);
+        if (isDifficulty(saved.difficulty)) setDifficulty(saved.difficulty);
       }
     } catch {
       // Storage can be blocked or full; the form still works without it.
@@ -144,12 +149,12 @@ export function NewAssessmentForm({
   useEffect(() => {
     if (!restored) return;
     try {
-      const saved: Saved = { jobTitle, levels, ctx, instructions, oneOffs, competencyIds, length, mix, purpose, language, engine, customTitle };
+      const saved: Saved = { jobTitle, levels, ctx, instructions, oneOffs, competencyIds, length, mix, purpose, language, engine, customTitle, difficulty };
       window.sessionStorage.setItem(STORAGE_KEY, JSON.stringify(saved));
     } catch {
       // ignore
     }
-  }, [restored, jobTitle, levels, ctx, instructions, oneOffs, competencyIds, length, mix, purpose, language, engine, customTitle]);
+  }, [restored, jobTitle, levels, ctx, instructions, oneOffs, competencyIds, length, mix, purpose, language, engine, customTitle, difficulty]);
 
   // Choosing a manager-or-above level seeds Leadership competencies once.
   function changeLevels(next: LevelKey[]) {
@@ -236,6 +241,7 @@ export function NewAssessmentForm({
       competencyIds,
       length,
       mix,
+      difficulty: difficulty || defaultDifficultyFor(combo.level),
       engine: effectiveEngine || null,
       instructions,
       jobDescription: ctx.jobDescription,
@@ -366,6 +372,8 @@ export function NewAssessmentForm({
           setLanguage={setLanguage}
           engine={effectiveEngine}
           setEngine={setEngine}
+          difficulty={difficulty}
+          setDifficulty={setDifficulty}
           engines={engines}
           defaultEngine={defaultEngine}
           levelsIncluded={levels}
@@ -405,6 +413,14 @@ export function NewAssessmentForm({
               <dt className="text-muted">Purpose and length</dt>
               <dd className="text-foreground capitalize">
                 {purpose}, {length} (about {questionTotalFor(length, competencyIds.length)} questions)
+              </dd>
+              <dt className="text-muted">Difficulty</dt>
+              <dd className="text-foreground">
+                {difficulty
+                  ? DIFFICULTY_INFO[difficulty].label
+                  : sortLevels(levels)
+                      .map((l) => (levels.length > 1 ? `${LEVELS[l].label}: ${DIFFICULTY_INFO[defaultDifficultyFor(l)].label}` : DIFFICULTY_INFO[defaultDifficultyFor(l)].label))
+                      .join(", ")}
               </dd>
               <dt className="text-muted">Language</dt>
               <dd className="text-foreground">{language === "en" ? "English" : language === "az" ? "Azərbaycan dili" : "Русский"}</dd>
