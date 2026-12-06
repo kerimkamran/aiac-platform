@@ -242,8 +242,8 @@ export function formatKeyProblem(format: ResponseFormat, options: { text?: strin
  *   rate_all    50% distance part 100 * (1 - mean|rating - key| / 3), a
  *               missing rating counting the full distance 3, plus 50% pattern
  *               part 100 * max(0, pearson(ratings, key)). The pattern part is
- *               0 when any rating is missing or all ratings are equal, so
- *               "the same rating for everything" earns little.
+ *               0 when any rating is missing. The same rating on every
+ *               option scores 0 for the whole item.
  *   best_worst  50% the best pick's score plus 50% worst credit
  *               100 * (best - picked worst) / (best - lowest), clamped 0-100
  *               (0 when every score is equal). A missing pick earns 0 for its
@@ -265,6 +265,8 @@ export function gradeResponse(
     const distance = given.reduce<number>((n, r, i) => n + (r === undefined ? MAX_DISTANCE : Math.abs(r - keys[i])), 0) / list.length;
     const distancePart = 100 * (1 - distance / MAX_DISTANCE);
     const complete = given.every((r) => r !== undefined);
+    // The standard: rating every option the same earns nothing at all.
+    if (complete && new Set(given).size === 1) return 0;
     const r = complete ? pearson(given as number[], keys) : null;
     const patternPart = r === null ? 0 : 100 * Math.max(0, r);
     return Math.round(0.5 * distancePart + 0.5 * patternPart);

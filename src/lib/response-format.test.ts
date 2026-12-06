@@ -124,12 +124,8 @@ describe("grading", () => {
   it("rate_all: matching every key rating scores 100", () => {
     expect(gradeResponse("rate_all", graded, "A=1,B=4,C=3,D=1")).toBe(100);
   });
-  it("rate_all: the same rating for everything earns little (no pattern part)", () => {
-    // distance 1.25 -> 100 * (1 - 1.25/3) = 58.3, halved; pattern 0.
-    expect(gradeResponse("rate_all", graded, "A=2,B=2,C=2,D=2")).toBe(29);
-    expect(gradeResponse("rate_all", graded, "A=3,B=3,C=3,D=3")).toBe(29);
-    expect(gradeResponse("rate_all", graded, "A=1,B=1,C=1,D=1")).toBeLessThan(35);
-    expect(gradeResponse("rate_all", graded, "A=4,B=4,C=4,D=4")).toBeLessThan(35);
+  it("rate_all: the same rating on every option scores 0", () => {
+    for (const r of [1, 2, 3, 4]) expect(gradeResponse("rate_all", graded, `A=${r},B=${r},C=${r},D=${r}`)).toBe(0);
   });
   it("rate_all: the right order one step off scores well; a reversed answer near nothing", () => {
     // distance 1 -> 66.7; pearson((2,3,4,2),(1,4,3,1)) = 0.754 -> 75.4.
