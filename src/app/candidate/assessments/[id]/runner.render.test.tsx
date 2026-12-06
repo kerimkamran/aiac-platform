@@ -66,4 +66,31 @@ describe("exam screen", () => {
     );
     expect(html).toContain("Your camera is off. This is recorded for the reviewer.");
   });
+
+  // Batch 38: the newer formats draw their own controls and instructions.
+  const opts = [{ key: "A", text: "One" }, { key: "B", text: "Two" }, { key: "C", text: "Three" }];
+  const formatCases: [string, "rate_all" | "best_worst", (t: typeof en.candidate.exam) => string[]][] = [
+    ["rates every option", "rate_all", (t) => [t.formatRateAll, t.rating1, t.rating4, 'name="rate_q1_C"']],
+    ["picks the most and least effective", "best_worst", (t) => [t.formatBestWorst, t.mostEffective, t.leastEffective, 'name="worst_q1"']],
+  ];
+  for (const [label, format, expected] of formatCases) {
+    it(label, () => {
+      for (const text of [en.candidate.exam, az.candidate.exam, ru.candidate.exam]) {
+        const html = renderToString(
+          <AssessmentRunner
+            caId="11111111-2222-3333-4444-555555555555"
+            title="Test"
+            description=""
+            deadlineMs={Date.now() + 600_000}
+            totalQuestions={1}
+            sections={[{ id: "s1", title: "Section", questions: [{ id: "q1", type: "mcq", prompt: "Prompt?", options: opts, format }] }]}
+            submitAction={async () => undefined}
+            lang="en"
+            text={text}
+          />
+        );
+        for (const e of expected(text)) expect(html).toContain(e);
+      }
+    });
+  }
 });

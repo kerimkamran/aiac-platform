@@ -4,10 +4,19 @@
 // per-competency minimum (sectionMinimumProblems) before calling it.
 
 import { answerKeyProblem } from "@/lib/answer-key";
+import { formatKeyProblem, responseFormatOf } from "@/lib/response-format";
+import { criticResultOf, flaggedCount } from "@/lib/critic";
 
 export type PublishCheck = { label: string; ok: boolean; blocking: boolean };
 
-export type CheckQuestion = { question_type: string; options: { correct?: boolean; text: string; score?: number }[] | null };
+export type CheckQuestion = {
+  question_type: string;
+  options: { correct?: boolean; text: string; score?: number }[] | null;
+  // Batch 38: missing or null = 'single'.
+  response_format?: string | null;
+  // Batch 39: the critic result (questions.quality), staff only.
+  quality?: unknown;
+};
 export type CheckSection = {
   target_score: number | null;
   questions: CheckQuestion[];
@@ -40,7 +49,17 @@ export function publishChecks(input: { sections: CheckSection[] }): PublishCheck
     // best answer worth 100; legacy rows with one correct option still pass.
     return answerKeyProblem(q.options) !== null;
   }).length;
+  // Rate-every-option and best-and-worst items (0033): four or more options,
+  // a score on each; best and worst has one uniquely lowest score; rate every
+  // option has a stretched key (one option keyed 4, one keyed 1).
+  const badFormat = questions.filter(
+    (q) => q.question_type === "mcq" && formatKeyProblem(responseFormatOf(q.response_format), q.options) !== null
+  ).length;
   const thin = sections.filter((s) => s.competency_id && s.questions.length < MIN_QUESTIONS_PER_COMPETENCY_SECTION);
+  // Critic flags (Batch 39): a warning, never a block. The publish dialog
+  // asks the reviewer to confirm when any remain.
+  const flagged = flaggedCount(questions);
+  const criticRan = questions.some((q) => criticResultOf(q.quality) !== null);
 
   return [
     {
@@ -53,6 +72,16 @@ export function publishChecks(input: { sections: CheckSection[] }): PublishCheck
       ok: badMcq === 0,
       blocking: true,
     },
+    ...(questions.some((q) => q.question_type === "mcq" && responseFormatOf(q.response_format) !== "single")
+      ? [
+          {
+            label:
+              "Every rate-every-option and best-and-worst question has at least 4 scored options; each best-and-worst question has one option scored lower than all the others; each rate-every-option question has one option scored 75 or more and one scored 24 or less",
+            ok: badFormat === 0,
+            blocking: true,
+          },
+        ]
+      : []),
     {
       label:
         thin.length === 0
@@ -61,6 +90,18 @@ export function publishChecks(input: { sections: CheckSection[] }): PublishCheck
       ok: thin.length === 0,
       blocking: true,
     },
+    ...(criticRan
+      ? [
+          {
+            label:
+              flagged === 0
+                ? 'No question is marked "AI guessed this"'
+                : `${flagged} question${flagged === 1 ? " is" : "s are"} still marked "AI guessed this": the AI critic found the intended answer without the answer key`,
+            ok: flagged === 0,
+            blocking: false,
+          },
+        ]
+      : []),
     {
       label: "Every section has at least one question",
       ok: sections.every((s) => s.questions.length > 0),

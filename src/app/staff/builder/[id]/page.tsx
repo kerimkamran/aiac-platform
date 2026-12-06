@@ -19,6 +19,7 @@ import {
   duplicateAssessment,
   setAssessmentArchived,
   requestPublishReview,
+  applySuggestedTime,
 } from "../actions";
 import { PublishChecklist } from "./PublishChecklist";
 import { publishChecks as publishChecksFor, type CheckQuestion, type PublishCheck } from "@/lib/publish-checks";
@@ -28,10 +29,15 @@ import { ConfirmSubmitButton } from "@/components/ConfirmSubmitButton";
 import { ToastFromParams, type ToastSpec } from "@/components/Toaster";
 import { InlineFormError } from "@/components/InlineFormError";
 import { LEVELS, isLevelKey } from "@/lib/levels";
+import { DIFFICULTY_INFO, resolveDifficulty } from "@/lib/difficulty";
 import { buttonClass } from "@/components/ui/Button";
 import { SubmitButton } from "@/components/ui/SubmitButton";
-import { AnswerKeyList, OptionRowsFields } from "./AnswerKey";
+import { AnswerKeyList, OptionRowsFields, ResponseFormatField } from "./AnswerKey";
+import { newQuestionFormat, RESPONSE_FORMAT_LABELS, responseFormatOf } from "@/lib/response-format";
 import type { KeyOption } from "@/lib/answer-key";
+import { criticResultOf, editedCount, flaggedCount } from "@/lib/critic";
+import { CriticBadge } from "./CriticBadge";
+import { suggestedTimeMinutes, timedQuestionFromRow } from "@/lib/time-estimate";
 
 const TOAST_SPECS: ToastSpec[] = [
   { param: "error", variant: "error" },
@@ -103,7 +109,7 @@ export default async function BuilderDetailPage({
   const [{ data: sections }, { data: competencies }, { data: invitees }, { data: proctoring }] = await Promise.all([
     supabase
       .from("assessment_sections")
-      .select("id, title, sequence, competency_id, target_score, competencies(name, category), questions(id, question_type, prompt, options, weight, sequence)")
+      .select("id, title, sequence, competency_id, target_score, competencies(name, category), questions(*)")
       .eq("assessment_id", id)
       .order("sequence"),
     supabase.from("competencies").select("id, name, category").order("category").order("name"),
@@ -118,7 +124,7 @@ export default async function BuilderDetailPage({
 
   // The brief card: where this draft came from and what context the engine
   // was given. Counts and labels only; the context text is never shown here.
-  const brief = assessment as { target_level?: string | null; vacancy_title?: string | null; engine?: string | null; content_language?: string | null; generated_at?: string | null; generated_by?: string | null };
+  const brief = assessment as { target_level?: string | null; difficulty?: string | null; vacancy_title?: string | null; engine?: string | null; content_language?: string | null; generated_at?: string | null; generated_by?: string | null };
   const { data: briefRun } = await supabase
     .from("generation_runs")
     .select("context_snapshot, engine, created_at")
@@ -143,6 +149,26 @@ export default async function BuilderDetailPage({
       questions: (s.questions || []) as unknown as CheckQuestion[],
     })),
   });
+  // A hand-added question starts in the draft's own answer format (Batch 38).
+  const addFormat = newQuestionFormat({
+    chosen: (briefRun?.context_snapshot as { answerFormat?: unknown } | null)?.answerFormat,
+    level: briefLevel,
+    existing: (sections || [])
+      .flatMap((s) => (s.questions || []) as { question_type?: string; response_format?: unknown }[])
+      .filter((q) => q.question_type === "mcq")
+      .map((q) => q.response_format),
+  });
+  const flagged = flaggedCount((sections || []).flatMap((s) => (s.questions || []) as { quality?: unknown }[]));
+  const editedAfterFlag = editedCount((sections || []).flatMap((s) => (s.questions || []) as { quality?: unknown }[]));
+  // Batch 40: the suggested time from the current questions. A draft whose
+  // limit nobody set by hand already follows it; otherwise it is shown next
+  // to the limit for the reviewer to take or leave.
+  const suggestedMinutes = suggestedTimeMinutes(
+    (sections || []).flatMap((s) => ((s.questions || []) as Parameters<typeof timedQuestionFromRow>[0][]).map(timedQuestionFromRow)),
+    briefLevel
+  );
+  const timeLimitMinutes = Number(assessment.time_limit_minutes);
+  const limitSetByHand = (assessment as { time_limit_manual?: unknown }).time_limit_manual !== false;
   const sourceLanguage = brief.content_language === "az" || brief.content_language === "ru" ? brief.content_language : "en";
   const translationTargets = (["az", "ru"] as const).filter((l) => l !== sourceLanguage);
   const addSectionWithId = addSection.bind(null, id);
@@ -176,6 +202,8 @@ export default async function BuilderDetailPage({
             title={assessment.title}
             checks={publishChecks}
             aiDraft={!!assessment.generated_by}
+            flagged={flagged}
+            edited={editedAfterFlag}
             action={publishAssessment.bind(null, id)}
           />
         )}
@@ -183,6 +211,15 @@ export default async function BuilderDetailPage({
           <form action={setAssessmentArchived.bind(null, id, false)}>
             <SubmitButton pendingLabel="Restoring…">Restore this test</SubmitButton>
           </form>
+        )}
+        {assessment.status !== "draft" && (
+          <Link
+            href={`/staff/builder/${id}/stats`}
+            className="inline-flex items-center gap-2 border border-line text-sm font-semibold px-4 py-2.5 rounded-xl text-foreground hover:border-accent hover:text-accent-dark transition-colors"
+          >
+            <Icon name="chart" className="w-4 h-4" />
+            Item statistics
+          </Link>
         )}
         {assessment.status === "published" && (
           <Link href={`/staff/invite?test=${id}`} className={buttonClass({ size: "md" })}>
@@ -206,6 +243,9 @@ export default async function BuilderDetailPage({
         <summary className="cursor-pointer text-sm text-muted hover:text-foreground font-semibold inline-flex items-center gap-1.5 list-none">
           <Icon name="grid" className="w-4 h-4" />
           Edit title, description &amp; time limit
+          <span className="font-normal">
+            · {timeLimitMinutes} min{questionCount > 0 && suggestedMinutes !== timeLimitMinutes ? ` (suggested ${suggestedMinutes})` : ""}
+          </span>
         </summary>
         <Card className="p-5 mt-3">
           <form action={updateMetaWithId} className="space-y-3">
@@ -230,11 +270,27 @@ export default async function BuilderDetailPage({
                 defaultValue={assessment.time_limit_minutes}
                 className="w-32 bg-background border border-line-control rounded-xl px-3.5 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-accent"
               />
+              <p className="text-xs text-muted">
+                Suggested time: <span className="font-semibold text-foreground">{suggestedMinutes} min</span>
+              </p>
               <button className={buttonClass({ size: "sm", className: "ml-auto" })}>
                 Save changes
               </button>
             </div>
+            <p className="text-xs text-muted">
+              The suggestion is reading time (about 200 words a minute) plus thinking time for each answer format, rounded up to the next 5 minutes.{" "}
+              {assessment.status !== "draft"
+                ? "This test keeps its time limit unless you change it."
+                : limitSetByHand
+                  ? "The time limit was set by hand, so it stays as it is when questions change."
+                  : "This draft follows it while questions change. Type another limit to set your own."}
+            </p>
           </form>
+          {questionCount > 0 && suggestedMinutes !== timeLimitMinutes && !locked && assessment.status !== "archived" && (
+            <form action={applySuggestedTime.bind(null, id)} className="mt-3">
+              <SubmitButton variant="secondary" pendingLabel="Saving…">{`Use the suggested ${suggestedMinutes} min`}</SubmitButton>
+            </form>
+          )}
         </Card>
       </details>
 
@@ -277,7 +333,9 @@ export default async function BuilderDetailPage({
           <div>
             <dt className="text-xs font-semibold text-muted">Level</dt>
             <dd className="font-medium text-foreground">
-              {briefLevel ? `${LEVELS[briefLevel].label} · pass mark ${LEVELS[briefLevel].passMark}%` : "Not set"}
+              {briefLevel
+                ? `${LEVELS[briefLevel].label} · pass mark ${LEVELS[briefLevel].passMark}% · ${DIFFICULTY_INFO[resolveDifficulty(brief.difficulty, briefLevel)].label} difficulty`
+                : "Not set"}
             </dd>
           </div>
           <div>
@@ -327,6 +385,10 @@ export default async function BuilderDetailPage({
               options: KeyOption[] | null;
               weight: number;
               sequence: number;
+              // 0033; absent before the migration (then 'single').
+              response_format?: string | null;
+              // 0034: the critic result, staff only.
+              quality?: unknown;
             }[]).sort((a, b) => a.sequence - b.sequence);
             return (
               <Card key={section.id} className="p-6">
@@ -409,7 +471,12 @@ export default async function BuilderDetailPage({
                         <div className="flex items-center gap-1.5 shrink-0">
                           <span className="inline-flex items-center gap-1 text-xs font-semibold text-muted bg-background ring-1 ring-inset ring-line px-2 py-1 rounded-full">
                             <Icon name={q.question_type === "mcq" ? "checkCircle" : "file"} className="w-3 h-3" />
-                            {q.question_type === "mcq" ? "MCQ" : "Open"} · w{q.weight}
+                            {q.question_type === "mcq"
+                              ? responseFormatOf(q.response_format) === "single"
+                                ? "MCQ"
+                                : `MCQ · ${RESPONSE_FORMAT_LABELS[responseFormatOf(q.response_format)]}`
+                              : "Open"}{" "}
+                            · w{q.weight}
                           </span>
                           <div className="flex items-center gap-0.5">
                             <form action={moveQuestion.bind(null, q.id, section.id, id, "up")}>
@@ -444,7 +511,10 @@ export default async function BuilderDetailPage({
                           </form>
                         </div>
                       </div>
-                      {q.options && q.options.length > 0 && <AnswerKeyList options={q.options} />}
+                      <CriticBadge result={criticResultOf(q.quality)} />
+                      {q.options && q.options.length > 0 && (
+                        <AnswerKeyList options={q.options} format={q.question_type === "mcq" ? responseFormatOf(q.response_format) : "single"} />
+                      )}
                       {locked ? (
                         <p className="text-xs text-muted mt-2">Locked: candidates have started this assessment.</p>
                       ) : (
@@ -461,7 +531,12 @@ export default async function BuilderDetailPage({
                               rows={3}
                               className="w-full bg-surface border border-line-control rounded-xl px-3 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-accent"
                             />
-                            {q.question_type === "mcq" && <OptionRowsFields idPrefix={`edit-${q.id}`} options={q.options} />}
+                            {q.question_type === "mcq" && (
+                              <>
+                                <ResponseFormatField idPrefix={`edit-${q.id}`} value={responseFormatOf(q.response_format)} />
+                                <OptionRowsFields idPrefix={`edit-${q.id}`} options={q.options} />
+                              </>
+                            )}
                             <SubmitButton size="sm" pendingLabel="Saving…">
                               Save question
                             </SubmitButton>
@@ -514,7 +589,8 @@ export default async function BuilderDetailPage({
                     />
                     <details>
                       <summary className="cursor-pointer text-xs font-semibold text-accent-dark list-none">Multiple choice: options and answer key</summary>
-                      <div className="mt-2">
+                      <div className="mt-2 space-y-3">
+                        <ResponseFormatField idPrefix={`add-${section.id}`} value={addFormat} />
                         <OptionRowsFields idPrefix={`add-${section.id}`} />
                       </div>
                     </details>

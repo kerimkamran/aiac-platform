@@ -1,6 +1,8 @@
 "use client";
 
-import { includesLeadership, type LevelKey } from "@/lib/levels";
+import { LEVELS, LEVEL_KEYS, includesLeadership, type LevelKey } from "@/lib/levels";
+import { DIFFICULTY_INFO, DIFFICULTY_KEYS, defaultDifficultyFor, type Difficulty } from "@/lib/difficulty";
+import { RESPONSE_FORMAT_HELP, RESPONSE_FORMAT_LABELS, defaultFormatFor, isResponseFormat, type ResponseFormat } from "@/lib/response-format";
 import { useState } from "react";
 import { LENGTH_TOTALS, MIN_ITEMS_PER_COMPETENCY, questionTotalFor, type AssessmentLength, type GenerationLanguage, type QuestionMix } from "@/lib/generation";
 import type { EngineKey } from "@/lib/ai-engine";
@@ -48,6 +50,10 @@ export function MeasureCard({
   setLanguage,
   engine,
   setEngine,
+  difficulty,
+  setDifficulty,
+  answerFormat,
+  setAnswerFormat,
   engines,
   defaultEngine,
   levelsIncluded,
@@ -70,6 +76,12 @@ export function MeasureCard({
   setLanguage: (v: GenerationLanguage) => void;
   engine: EngineKey | "";
   setEngine: (v: EngineKey | "") => void;
+  // "" = each draft uses its level's default difficulty.
+  difficulty: Difficulty | "";
+  setDifficulty: (v: Difficulty | "") => void;
+  // "" = each draft uses its level's answer format.
+  answerFormat: ResponseFormat | "";
+  setAnswerFormat: (v: ResponseFormat | "") => void;
   engines: CatalogEngine[];
   defaultEngine: EngineKey;
   levelsIncluded: LevelKey[];
@@ -93,6 +105,15 @@ export function MeasureCard({
   const atLimit = competencyIds.length >= MAX_COMPETENCIES;
   const defaultEngineName = engines.find((e) => e.key === defaultEngine)?.displayName ?? defaultEngine;
   const defaultUsable = engines.some((e) => e.key === defaultEngine && e.enabled && e.configured);
+  // The level defaults, in level order, e.g. "Entry / Specialist: Standard".
+  const orderedLevels = LEVEL_KEYS.filter((l) => levelsIncluded.includes(l));
+  const levelDefaults = orderedLevels.map((l) => `${LEVELS[l].label}: ${DIFFICULTY_INFO[defaultDifficultyFor(l)].label}`).join(", ");
+  const defaultDifficultyLabel =
+    orderedLevels.length === 1
+      ? `Match the level (${DIFFICULTY_INFO[defaultDifficultyFor(orderedLevels[0])].label})`
+      : orderedLevels.length > 1
+        ? "Match each level"
+        : "Match the level";
 
   function toggleCompetency(id: string) {
     if (competencyIds.includes(id)) setCompetencyIds(competencyIds.filter((x) => x !== id));
@@ -261,6 +282,64 @@ export function MeasureCard({
               {draftCount > 1
                 ? "Applies only when one draft is created. A batch keeps the job title and level as titles."
                 : "Used as the draft's title."}
+            </p>
+          </div>
+          <div className="space-y-2">
+            <label htmlFor="difficulty" className="text-xs font-semibold text-muted block">
+              Difficulty
+            </label>
+            <select
+              id="difficulty"
+              value={difficulty}
+              onChange={(e) => setDifficulty(e.target.value as Difficulty | "")}
+              aria-describedby="difficulty-help"
+              className="w-full bg-surface border border-line-control rounded-xl px-3.5 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-accent"
+            >
+              <option value="">{defaultDifficultyLabel}</option>
+              {DIFFICULTY_KEYS.map((d) => (
+                <option key={d} value={d}>
+                  {DIFFICULTY_INFO[d].label}
+                </option>
+              ))}
+            </select>
+            <p id="difficulty-help" className="text-xs text-muted">
+              {difficulty
+                ? `${DIFFICULTY_INFO[difficulty].summary}${orderedLevels.length > 1 ? " Used for every level in this batch." : ""}`
+                : orderedLevels.length > 1
+                  ? `Each draft uses its level's setting: ${levelDefaults}.`
+                  : orderedLevels.length === 1
+                    ? DIFFICULTY_INFO[defaultDifficultyFor(orderedLevels[0])].summary
+                    : "Standard for Entry, Advanced for Senior to Director, Ultimate for C-level."}
+            </p>
+          </div>
+          <div className="space-y-2">
+            <label htmlFor="answer-format" className="text-xs font-semibold text-muted block">
+              Answer format
+            </label>
+            <select
+              id="answer-format"
+              value={answerFormat}
+              onChange={(e) => setAnswerFormat(isResponseFormat(e.target.value) ? e.target.value : "")}
+              aria-describedby="answer-format-help"
+              className="w-full bg-surface border border-line-control rounded-xl px-3.5 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-accent"
+            >
+              <option value="">
+                {orderedLevels.length === 1
+                  ? `Match the level (${RESPONSE_FORMAT_LABELS[defaultFormatFor(orderedLevels[0])]})`
+                  : orderedLevels.length > 1
+                    ? "Match each level"
+                    : "Match the level"}
+              </option>
+              <option value="best_worst">{RESPONSE_FORMAT_LABELS.best_worst}</option>
+              <option value="rate_all">{RESPONSE_FORMAT_LABELS.rate_all}</option>
+              <option value="single">{RESPONSE_FORMAT_LABELS.single} only</option>
+            </select>
+            <p id="answer-format-help" className="text-xs text-muted">
+              {answerFormat
+                ? `${RESPONSE_FORMAT_HELP[answerFormat]}${orderedLevels.length > 1 ? " Used for every level in this batch." : ""}`
+                : orderedLevels.length === 1
+                  ? RESPONSE_FORMAT_HELP[defaultFormatFor(orderedLevels[0])]
+                  : "Best and worst for Entry; rate every option for Senior and above."}
             </p>
           </div>
           <div className="space-y-2">

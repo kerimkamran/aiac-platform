@@ -4,6 +4,15 @@
 // through get_runner_questions(), which returns only key and text.
 
 import { FAILURE_TYPES, FAILURE_TYPE_LABELS, isFailureType, optionScore, type KeyOption } from "@/lib/answer-key";
+import {
+  RESPONSE_FORMATS,
+  RESPONSE_FORMAT_HELP,
+  RESPONSE_FORMAT_LABELS,
+  formatKeyProblem,
+  keyRating,
+  worstOption,
+  type ResponseFormat,
+} from "@/lib/response-format";
 
 function scoreClass(score: number): string {
   if (score >= 100) return "text-good bg-good-soft";
@@ -11,8 +20,13 @@ function scoreClass(score: number): string {
   return "text-muted bg-background ring-1 ring-inset ring-line";
 }
 
-export function AnswerKeyList({ options }: { options: KeyOption[] }) {
+export function AnswerKeyList({ options, format = "single" }: { options: KeyOption[]; format?: ResponseFormat }) {
+  // Batch 38: the keys the newer formats derive from the scores.
+  const worstKey = format === "best_worst" ? worstOption(options)?.key ?? null : null;
+  const problem = formatKeyProblem(format, options);
   return (
+    <>
+    {problem && <p className="mt-2 text-xs font-medium text-critical">{RESPONSE_FORMAT_LABELS[format]}: {problem}.</p>}
     <ul className="mt-2 space-y-1.5">
       {options.map((o) => {
         const score = optionScore(o);
@@ -27,6 +41,9 @@ export function AnswerKeyList({ options }: { options: KeyOption[] }) {
               </span>
               <span className={score >= 100 ? "text-foreground font-medium" : ""}>
                 {o.key}. {o.text}
+                {format === "rate_all" && <span className="ml-1.5 text-muted">(key rating {keyRating(score)} of 4)</span>}
+                {format === "best_worst" && score >= 100 && <span className="ml-1.5 text-muted">(most effective)</span>}
+                {format === "best_worst" && o.key === worstKey && <span className="ml-1.5 text-muted">(least effective)</span>}
               </span>
             </div>
             {(isFailureType(o.failure_type) || o.rationale) && (
@@ -41,6 +58,33 @@ export function AnswerKeyList({ options }: { options: KeyOption[] }) {
         );
       })}
     </ul>
+    </>
+  );
+}
+
+// The answer-format select for the add and edit forms (Batch 38). The same
+// graded key serves every format; the help line says what each one asks.
+export function ResponseFormatField({ idPrefix, value = "single" }: { idPrefix: string; value?: ResponseFormat }) {
+  return (
+    <div className="space-y-1">
+      <label htmlFor={`${idPrefix}-format`} className="block text-xs font-semibold text-muted">
+        Answer format (multiple choice)
+      </label>
+      <select id={`${idPrefix}-format`} name="response_format" defaultValue={value} className={`w-full sm:w-auto ${inputClass}`}>
+        {RESPONSE_FORMATS.map((f) => (
+          <option key={f} value={f}>
+            {RESPONSE_FORMAT_LABELS[f]}
+          </option>
+        ))}
+      </select>
+      <ul className="text-xs text-muted space-y-0.5">
+        {RESPONSE_FORMATS.filter((f) => f !== "single").map((f) => (
+          <li key={f}>
+            <span className="font-semibold text-foreground">{RESPONSE_FORMAT_LABELS[f]}:</span> {RESPONSE_FORMAT_HELP[f]}
+          </li>
+        ))}
+      </ul>
+    </div>
   );
 }
 

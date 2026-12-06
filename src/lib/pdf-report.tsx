@@ -125,6 +125,12 @@ export type ReportData = {
     reviewerNote?: string | null;
     // Multiple choice, staff copy only: the chosen option and what it is worth.
     choice?: { key: string; kind: "full" | "partial" | "none"; score: number } | null;
+    // Rate every option / best and worst (Batch 38), staff copy only: the
+    // candidate's answer next to the key, one line per option.
+    formatAnswer?: {
+      format: "rate_all" | "best_worst";
+      lines: { key: string; text: string; picked: string; keyed: string }[];
+    } | null;
   }[];
   // Candidates get their own copy without the AI rationale and review flags (plan v2, section 9).
   showAiRationale?: boolean;
@@ -300,7 +306,21 @@ export function CandidateReportDocument({ data }: { data: ReportData }) {
             <Text style={styles.questionPrompt}>
               {i + 1}. {r.prompt}
             </Text>
-            <Text style={styles.questionAnswer}>{r.answer || c.noAnswer}</Text>
+            {showRationale && r.formatAnswer ? (
+              <View>
+                <Text style={styles.questionAnswer}>{r.formatAnswer.format === "rate_all" ? c.answerRatings : c.answerBestWorst}</Text>
+                {r.formatAnswer.lines.map((l) => {
+                  const word = (v: string) => (v === "best" ? c.mostEffective : v === "worst" ? c.leastEffective : v || "–");
+                  return (
+                    <Text key={l.key} style={styles.questionAnswer}>
+                      {l.key}. {l.text} ({word(l.picked)} / {word(l.keyed)})
+                    </Text>
+                  );
+                })}
+              </View>
+            ) : (
+              <Text style={styles.questionAnswer}>{r.answer || c.noAnswer}</Text>
+            )}
             {showRationale && r.choice && (
               <Text style={styles.questionAnswer}>{c.optionChosen(r.choice.key, r.choice.kind, r.choice.score)}</Text>
             )}

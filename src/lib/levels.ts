@@ -69,6 +69,84 @@ export const LEVELS: Record<LevelKey, LevelInfo> = {
   },
 };
 
+// How difficulty scales with the level (quality standard section 7). Harder
+// means a longer time horizon, more interacting factors and higher stakes,
+// never trivia or length. The table's four columns map to the five levels:
+// Entry uses the first-line column for the candidate's own work, Senior
+// Specialist sits between first-line and middle, Manager is middle management,
+// Director is senior leadership, C-level is C-level.
+export type LevelDemands = {
+  timeHorizon: string;
+  factors: string;
+  stakeholders: string;
+  ambiguity: string;
+  information: string;
+  stakes: string;
+  ethics: string;
+};
+
+export const LEVEL_DEMANDS: Record<LevelKey, LevelDemands> = {
+  entry: {
+    timeHorizon: "consequences within 3 months to 1 year",
+    factors: "2-3 factors to combine",
+    stakeholders: "the candidate's team and own manager, or one customer",
+    ambiguity: "a clear goal with an unclear method",
+    information: "about one page of facts",
+    stakes: "the candidate's own work and the team's output",
+    ethics: "fairness and confidentiality",
+  },
+  senior: {
+    timeHorizon: "consequences within 1 year",
+    factors: "3-4 factors to combine",
+    stakeholders: "the team, the own manager and one or two other teams",
+    ambiguity: "a clear goal, an unclear method and one conflicting priority",
+    information: "one or two short sources (a figure, a quoted message)",
+    stakes: "the team's output and a cross-team commitment",
+    ethics: "fairness, confidentiality and pressure to cut a corner",
+  },
+  manager: {
+    timeHorizon: "consequences over 1-2 years",
+    factors: "4-5 factors to combine",
+    stakeholders: "peers and other functions as well as the own team",
+    ambiguity: "conflicting priorities that cannot all be met",
+    information: "three to five short sources (figures, a message, a plan)",
+    stakes: "the unit's targets",
+    ethics: "compliance against targets",
+  },
+  director: {
+    timeHorizon: "consequences over 2-5 years",
+    factors: "6-8 factors that interact",
+    stakeholders: "the executive team and key clients",
+    ambiguity: "the real problem itself is unclear",
+    information: "a data pack with financial figures",
+    stakes: "profit and strategy",
+    ethics: "conflicts of interest",
+  },
+  c_level: {
+    timeHorizon: "consequences over 5-20 years or more",
+    factors: "a whole system with feedback loops",
+    stakeholders: "the board, a regulator, investors, the media and government",
+    ambiguity: "an unclear problem, contested values and incomplete facts",
+    information: "a case file whose facts change as new updates arrive",
+    stakes: "the company's survival, licence or reputation",
+    ethics: "legal and ethical grey zones under deal or political pressure",
+  },
+};
+
+/** The section 7 demands for one level, as prompt lines. */
+export function levelDemandLines(level: LevelKey): string {
+  const d = LEVEL_DEMANDS[level];
+  return [
+    `- Time horizon: ${d.timeHorizon}.`,
+    `- Factors: ${d.factors}.`,
+    `- Stakeholders: ${d.stakeholders}.`,
+    `- Ambiguity: ${d.ambiguity}.`,
+    `- Information given: ${d.information}.`,
+    `- What is at stake: ${d.stakes}.`,
+    `- Ethics: ${d.ethics}.`,
+  ].join("\n");
+}
+
 export function isLevelKey(value: unknown): value is LevelKey {
   return typeof value === "string" && (LEVEL_KEYS as readonly string[]).includes(value);
 }
