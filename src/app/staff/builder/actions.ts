@@ -34,7 +34,7 @@ import { formatKeyProblem, resolveFormat, responseFormatOf, withFormatColumn, RE
 import { LEVELS, isLevelKey, includesLeadership, levelLabelFor, type LevelKey } from "@/lib/levels";
 import { isDifficulty, resolveDifficulty, type Difficulty } from "@/lib/difficulty";
 import { OPTIONAL_COLUMNS, writeWithOptionalColumns } from "@/lib/optional-columns";
-import { followsSuggestion, manualAfterSave, suggestedTimeMinutes, timedQuestionFromRow } from "@/lib/time-estimate";
+import { followsSuggestion, manualAfterSave, suggestedTimeMinutes, timedQuestionFromRow, withFollowUpTime } from "@/lib/time-estimate";
 import {
   BUILDER_PAGE_MAX_DURATION_MS,
   criticEngineOrder,
@@ -150,7 +150,10 @@ async function loadSuggestedTime(supabase: Db, assessmentId: string) {
       return timedQuestionFromRow(body ? { ...q, prompt: [body, q.case_update, q.prompt].filter(Boolean).join("\n\n") } : q);
     })
   );
-  return { assessment: assessment as Record<string, unknown> | null, suggestion: suggestedTimeMinutes(questions, level), questionCount: questions.length };
+  const base = suggestedTimeMinutes(questions, level);
+  const openCount = questions.filter((q) => q.type === "text").length;
+  const suggestion = (assessment as { follow_ups?: unknown } | null)?.follow_ups === true ? withFollowUpTime(base, openCount) : base;
+  return { assessment: assessment as Record<string, unknown> | null, suggestion, questionCount: questions.length };
 }
 
 // After questions change, a draft whose limit nobody set by hand takes the
@@ -653,10 +656,13 @@ async function insertGeneratedAssessment(
   // Reading time plus thinking time per answer format (Batch 40). The draft
   // follows this suggestion until a reviewer sets the limit by hand.
   // A question that follows a shared case is timed with the case it is read with.
-  const timeLimitMinutes = suggestedTimeMinutes(
+  const baseMinutes = suggestedTimeMinutes(
     params.generated.sections.flatMap((s) => s.questions.map((q) => (q.caseContext ? { ...q, prompt: `${q.caseContext}\n\n${q.prompt}` } : q))),
     params.level
   );
+  // Ultimate drafts ask follow-up questions on open answers: time for them too.
+  const openCount = params.generated.sections.reduce((n, s) => n + s.questions.filter((q) => q.type === "text").length, 0);
+  const timeLimitMinutes = params.difficulty === "ultimate" ? withFollowUpTime(baseMinutes, openCount) : baseMinutes;
   const passMark = LEVELS[params.level].passMark;
 
   const { data: assessment, error } = await insertAssessmentRow(supabase, {
@@ -675,6 +681,8 @@ async function insertGeneratedAssessment(
       vacancy_title: params.vacancyTitle,
       target_level: params.level,
       difficulty: params.difficulty,
+      // Follow-up questions on open answers (Batch 47): on by default at Ultimate.
+      follow_ups: params.difficulty === "ultimate",
     });
 
   if (error || !assessment) throw new Error(error?.message || "Failed to create the generated assessment.");
@@ -2000,6 +2008,27 @@ export async function createParallelVersion(assessmentId: string) {
         `Parallel version created: ${changed} of ${total} questions rewritten${kept > 0 ? `, ${kept} kept as they were (rewrite them by hand or regenerate)` : ""}. Review every question and run the expert key check before publishing.`
       )
   );
+}
+
+// Follow-up questions on open answers (Batch 47, migration 0040). Fixed once
+// candidates have started, like the rest of the test.
+export async function updateFollowUps(assessmentId: string, formData: FormData) {
+  await requireStaff();
+  const supabase = await createClient();
+  const back = `/staff/builder/${assessmentId}`;
+  const on = formData.get("follow_ups") === "on";
+  const { data: lockedData } = await supabase.rpc("assessment_is_locked", { p_assessment_id: assessmentId });
+  if (lockedData === true) redirect(`${back}?error=` + encodeURIComponent("Candidates have started this test, so this setting can no longer change."));
+  const { error } = await supabase.from("assessments").update({ follow_ups: on }).eq("id", assessmentId);
+  if (error) {
+    redirect(
+      `${back}?error=` +
+        encodeURIComponent(/follow_ups/.test(error.message) ? "Follow-up questions need database migration 0040. Ask the Super Admin to run it." : error.message)
+    );
+  }
+  await syncSuggestedTime(supabase, assessmentId);
+  revalidatePath(back);
+  redirect(`${back}?added=` + encodeURIComponent(on ? "Follow-up questions are on for open answers." : "Follow-up questions are off."));
 }
 
 // Edits a shared case's title and text (Batch 46). The database refuses once

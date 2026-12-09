@@ -1,7 +1,7 @@
 import { createClient } from "@/lib/supabase/server";
 import Link from "next/link";
 import { redirect } from "next/navigation";
-import { logIntegrityEvent, saveDraft, startAssessment, startSection, submitAssessment } from "./actions";
+import { logIntegrityEvent, requestFollowUp, saveDraft, startAssessment, startSection, submitAssessment } from "./actions";
 import { AssessmentRunner, type RunnerSection } from "./runner";
 import { timersFromRows } from "@/lib/section-timer";
 import { responseFormatOf } from "@/lib/response-format";
@@ -219,6 +219,15 @@ export default async function TakeAssessmentPage({ params }: { params: Promise<{
   const sectionTimers = timersFromRows((timerRows || []) as { section_id: string; time_limit_minutes: number | null; started_at: string | null }[]);
   const startSectionWithId = startSection.bind(null, id);
 
+  // Follow-up questions (Batch 47, 0040). Off when the column or table is missing.
+  const [{ data: testRow }, { data: fuRows }] = await Promise.all([
+    supabase.from("assessments").select("*").eq("id", ca.assessment_id).maybeSingle(),
+    supabase.from("follow_ups").select("question_id, prompt").eq("candidate_assessment_id", id),
+  ]);
+  const followUpsEnabled = (testRow as { follow_ups?: unknown } | null)?.follow_ups === true;
+  const followUps = Object.fromEntries(((fuRows || []) as { question_id: string; prompt: string }[]).map((r) => [r.question_id, r.prompt]));
+  const requestFollowUpWithId = requestFollowUp.bind(null, id);
+
   const deadlineMs = examDeadlineMs(startedAt, meta?.time_limit_minutes, extraMinutes);
 
   const totalQuestions = runnerSections.reduce((n, s) => n + s.questions.length, 0);
@@ -237,6 +246,9 @@ export default async function TakeAssessmentPage({ params }: { params: Promise<{
         logIntegrityAction={logIntegrityWithId}
         sectionTimers={sectionTimers}
         startSectionAction={startSectionWithId}
+        followUpsEnabled={followUpsEnabled}
+        followUps={followUps}
+        requestFollowUpAction={requestFollowUpWithId}
         serverNowMs={serverNow}
         serverDraft={serverDraft}
         watermarkLabel={user.email || "confidential"}
@@ -261,6 +273,9 @@ export default async function TakeAssessmentPage({ params }: { params: Promise<{
         logIntegrityAction={logIntegrityWithId}
         sectionTimers={sectionTimers}
         startSectionAction={startSectionWithId}
+        followUpsEnabled={followUpsEnabled}
+        followUps={followUps}
+        requestFollowUpAction={requestFollowUpWithId}
       serverNowMs={serverNow}
       serverDraft={serverDraft}
       watermarkLabel={user.email || "confidential"}

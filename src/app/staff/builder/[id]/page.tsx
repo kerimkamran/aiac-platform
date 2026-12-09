@@ -6,6 +6,7 @@ import {
   addQuestion,
   publishAssessment,
   updateProctoringSettings,
+  updateFollowUps,
   deleteAssessment,
   updateAssessmentMeta,
   updateSectionTarget,
@@ -799,6 +800,28 @@ export default async function BuilderDetailPage({
           <button className={buttonClass({ size: "md" })}>
             Save
           </button>
+        </form>
+      </Card>
+
+      <Card className="p-6 mb-6">
+        <p className="text-sm font-bold text-foreground mb-1">Follow-up questions</p>
+        <p className="text-xs text-muted mb-4">
+          When on, an open answer of 30 words or more gets one follow-up question built on what the candidate wrote (a trade-off they skipped, a
+          risk, what they would do if an assumption failed). The first answer is then locked, and both answers are scored together. On by
+          default at Ultimate difficulty.
+        </p>
+        <form action={updateFollowUps.bind(null, id)} className="flex flex-wrap items-center gap-4">
+          <label className="inline-flex items-center gap-2.5 text-sm font-medium cursor-pointer">
+            <input
+              type="checkbox"
+              name="follow_ups"
+              defaultChecked={(assessment as { follow_ups?: boolean }).follow_ups === true}
+              disabled={locked}
+              className="w-4 h-4 accent-[color:var(--brand)]"
+            />
+            Ask follow-up questions on open answers
+          </label>
+          {!locked && <button className={buttonClass({ size: "md", variant: "secondary" })}>Save</button>}
         </form>
       </Card>
     </div>

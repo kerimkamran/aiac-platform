@@ -65,7 +65,13 @@ export function ProctoredAssessmentRunner({
   logIntegrityAction,
   sectionTimers,
   startSectionAction,
+  followUpsEnabled,
+  followUps,
+  requestFollowUpAction,
 }: {
+  followUpsEnabled?: boolean;
+  followUps?: Record<string, string>;
+  requestFollowUpAction?: (questionId: string, answer: string) => Promise<string | null>;
   logIntegrityAction?: LogIntegrityAction;
   sectionTimers?: Record<string, SectionTimer>;
   startSectionAction?: (sectionId: string) => Promise<number | null>;
@@ -481,6 +487,9 @@ export function ProctoredAssessmentRunner({
     <AssessmentRunner
       sectionTimers={sectionTimers}
       startSectionAction={startSectionAction}
+      followUpsEnabled={followUpsEnabled}
+      followUps={followUps}
+      requestFollowUpAction={requestFollowUpAction}
       logIntegrityAction={logIntegrityAction}
       integrityBanner={cameraBanner}
       onQuestionIndexChange={onQuestionIndexChange}

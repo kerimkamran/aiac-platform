@@ -15,6 +15,7 @@ import { useIntegrityLog, type LogIntegrityAction } from "./use-integrity-log";
 import { isMcqAnswerComplete, type ResponseFormat } from "@/lib/response-format";
 import { BestWorstOptions, RateAllOptions } from "./FormatOptions";
 import { isSectionLocked, nextOpenStep, sectionSecondsLeft, type SectionTimer } from "@/lib/section-timer";
+import { FOLLOW_UP_KEY_PREFIX, MIN_FOLLOW_UP_WORDS, followUpKey, wordCount } from "@/lib/follow-up";
 
 export type RunnerSection = {
   id: string;
@@ -157,7 +158,15 @@ export function AssessmentRunner({
   onQuestionIndexChange,
   sectionTimers: initialSectionTimers,
   startSectionAction,
+  followUpsEnabled = false,
+  followUps: initialFollowUps,
+  requestFollowUpAction,
 }: {
+  // Batch 47: follow-up questions on the candidate's own open answers.
+  followUpsEnabled?: boolean;
+  // Follow-ups already asked in this attempt, by question id.
+  followUps?: Record<string, string>;
+  requestFollowUpAction?: (questionId: string, answer: string) => Promise<string | null>;
   // Batch 45: time limits per section, keyed by section id, with the start
   // the server recorded. Absent or empty = no section limits.
   sectionTimers?: Record<string, SectionTimer>;
@@ -405,6 +414,7 @@ export function AssessmentRunner({
       submittedRef.current = true;
       const fd = new FormData();
       for (const s of steps) fd.set(`q_${s.q.id}`, answersRef.current[s.q.id] || "");
+      for (const [k, v] of Object.entries(answersRef.current)) if (k.startsWith(FOLLOW_UP_KEY_PREFIX)) fd.set(k, v || "");
       fd.set("submit_reason", reason);
       setSubmitError(null);
       // The draft stays on this device until the server confirms. The
@@ -511,9 +521,38 @@ export function AssessmentRunner({
     else setIdx(next);
   }, [currentSectionLocked, reviewing, steps, idx, sectionLocked]);
 
+  /* Follow-up questions (Batch 47): leaving a long enough open answer asks
+     the server for one follow-up about it; the first answer is then locked. */
+  const [followUps, setFollowUps] = useState<Record<string, string>>(initialFollowUps ?? {});
+  const [followUpLoading, setFollowUpLoading] = useState<string | null>(null);
+  const followUpsRef = useRef(followUps);
+  useEffect(() => {
+    followUpsRef.current = followUps;
+  }, [followUps]);
+  // Runs `then` (moving on) unless a follow-up was just added to this question.
+  const withFollowUp = useCallback(
+    (then: () => void) => {
+      if (!current || current.q.type === "mcq" || !followUpsEnabled || !requestFollowUpAction || followUps[current.q.id] || answerLocked) return then();
+      const text = answers[current.q.id] || "";
+      if (wordCount(text) < MIN_FOLLOW_UP_WORDS) return then();
+      const qid = current.q.id;
+      setFollowUpLoading(qid);
+      requestFollowUpAction(qid, text)
+        .then((prompt) => {
+          if (prompt) setFollowUps((f) => ({ ...f, [qid]: prompt }));
+          else then();
+        })
+        .catch(() => then())
+        .finally(() => setFollowUpLoading(null));
+    },
+    [current, followUpsEnabled, requestFollowUpAction, followUps, answerLocked, answers]
+  );
+
   const set = useCallback(
     (qid: string, val: string) => {
       if (tabLocked) return;
+      // The first answer is locked once its follow-up has been asked.
+      if (followUpsRef.current[qid]) return;
       const sid = sectionOf.get(qid);
       if (sid && isSectionLocked(sectionTimers[sid], Date.now() + clockOffsetRef.current)) return;
       setDraft((d) => ({ ...d, answers: { ...d.answers, [qid]: val } }));
@@ -1007,6 +1046,32 @@ export function AssessmentRunner({
                 <p className="mt-2 text-sm tabular-nums text-muted">
                   {pluralText(lang, (answers[current.q.id] || "").trim().split(/\s+/).filter(Boolean).length, text.words)} {text.aim}
                 </p>
+                {followUpLoading === current.q.id && (
+                  <p className="mt-4 text-sm text-muted" role="status">
+                    {text.followUpPreparing}
+                  </p>
+                )}
+                {followUps[current.q.id] && (
+                  <div className="mt-6 rounded-card border border-brand bg-accent-soft p-4">
+                    <p className="text-sm font-semibold text-foreground">{text.followUpLabel}</p>
+                    <p className="mt-1 text-base leading-relaxed text-foreground" {...contentLangAttr}>
+                      {followUps[current.q.id]}
+                    </p>
+                    <p className="mt-1 text-sm text-muted">{text.followUpHint}</p>
+                    <label htmlFor={`followup-${current.q.id}`} className="sr-only">
+                      {text.followUpLabel}
+                    </label>
+                    <textarea
+                      id={`followup-${current.q.id}`}
+                      value={answers[followUpKey(current.q.id)] || ""}
+                      onChange={(e) => set(followUpKey(current.q.id), e.target.value)}
+                      disabled={answerLocked}
+                      rows={6}
+                      placeholder={text.followUpPlaceholder}
+                      className="mt-3 w-full resize-y rounded-card border border-line-control bg-surface px-4 py-3.5 text-base leading-relaxed text-foreground placeholder:text-muted focus:border-accent focus:outline-none focus:ring-[3px] focus:ring-accent disabled:cursor-not-allowed disabled:opacity-50"
+                    />
+                  </div>
+                )}
               </div>
             )}
           </div>
@@ -1025,8 +1090,9 @@ export function AssessmentRunner({
             {idx < total - 1 ? (
               <button
                 type="button"
-                onClick={() => setIdx((i) => Math.min(total - 1, i + 1))}
-                className="inline-flex min-h-12 items-center gap-2 rounded-md bg-brand px-6 text-sm font-semibold text-on-primary transition-colors hover:bg-brand-hover"
+                onClick={() => withFollowUp(() => setIdx((i) => Math.min(total - 1, i + 1)))}
+                disabled={followUpLoading !== null}
+                className="inline-flex min-h-12 items-center gap-2 rounded-md bg-brand px-6 text-sm font-semibold text-on-primary transition-colors hover:bg-brand-hover disabled:opacity-60"
               >
                 {text.next}
                 <Icon name="arrowRight" className="h-4 w-4" />
@@ -1034,8 +1100,9 @@ export function AssessmentRunner({
             ) : (
               <button
                 type="button"
-                onClick={() => setReviewing(true)}
-                className="inline-flex min-h-12 items-center gap-2 rounded-md bg-brand px-6 text-sm font-semibold text-on-primary transition-colors hover:bg-brand-hover"
+                onClick={() => withFollowUp(() => setReviewing(true))}
+                disabled={followUpLoading !== null}
+                className="inline-flex min-h-12 items-center gap-2 rounded-md bg-brand px-6 text-sm font-semibold text-on-primary transition-colors hover:bg-brand-hover disabled:opacity-60"
               >
                 {text.reviewAnswers}
                 <Icon name="checkCircle" className="h-4 w-4" />
