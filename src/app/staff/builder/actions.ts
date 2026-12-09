@@ -554,6 +554,11 @@ function judgeWarnings(final: ReturnType<typeof judgeSummary>, labels: string[])
   if (final.split > 0) {
     out.push(`On ${final.split} question${final.split === 1 ? "" : "s"} one judge chose a different best answer. Worth a second look.`);
   }
+  if (final.unchecked > 0) {
+    out.push(
+      `${final.unchecked} multiple-choice question${final.unchecked === 1 ? " was" : "s were"} not judged (not enough time in this request, or a judge did not answer). Regenerating a question runs the panel on it again.`
+    );
+  }
   return out;
 }
 

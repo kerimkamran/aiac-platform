@@ -41,14 +41,16 @@ create policy "case files staff write" on public.case_files for all to authentic
 revoke all on table public.case_files from anon;
 grant select, insert, update, delete on public.case_files to authenticated;
 
--- A case cannot change once candidates have started the test, like its questions.
+-- A case's text cannot change once candidates have started the test, like its
+-- questions. Only updates are guarded, so deleting a whole test (which
+-- cascades to its cases) works as before.
 create or replace function public.case_files_lock_guard()
 returns trigger
 language plpgsql
 set search_path = public
 as $$
 declare
-  v_assessment uuid := coalesce(new.assessment_id, old.assessment_id);
+  v_assessment uuid := old.assessment_id;
 begin
   if exists (
     select 1 from public.candidate_assessments ca
@@ -56,12 +58,12 @@ begin
   ) then
     raise exception 'Candidates have started this assessment, so its cases can no longer change.';
   end if;
-  return coalesce(new, old);
+  return new;
 end;
 $$;
 
 drop trigger if exists case_files_lock_guard on public.case_files;
-create trigger case_files_lock_guard before update or delete on public.case_files
+create trigger case_files_lock_guard before update on public.case_files
   for each row execute function public.case_files_lock_guard();
 
 create or replace function public.get_runner_cases(p_candidate_assessment_id uuid)
