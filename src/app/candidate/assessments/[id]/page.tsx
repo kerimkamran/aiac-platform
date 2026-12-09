@@ -1,8 +1,9 @@
 import { createClient } from "@/lib/supabase/server";
 import Link from "next/link";
 import { redirect } from "next/navigation";
-import { logIntegrityEvent, saveDraft, startAssessment, submitAssessment } from "./actions";
+import { logIntegrityEvent, saveDraft, startAssessment, startSection, submitAssessment } from "./actions";
 import { AssessmentRunner, type RunnerSection } from "./runner";
+import { timersFromRows } from "@/lib/section-timer";
 import { responseFormatOf } from "@/lib/response-format";
 import { ProctoredAssessmentRunner } from "./proctoring-gate";
 import { Icon } from "@/components/ui/Icon";
@@ -204,6 +205,11 @@ export default async function TakeAssessmentPage({ params }: { params: Promise<{
   const serverDraft = ((draftRow as { draft_answers?: Record<string, string> | null } | null)?.draft_answers ?? null) as Record<string, string> | null;
   const serverNow = nowMs();
 
+  // Section timers (Batch 45, 0038). Tolerant of the function not existing yet.
+  const { data: timerRows } = await supabase.rpc("get_runner_section_timers", { p_candidate_assessment_id: id });
+  const sectionTimers = timersFromRows((timerRows || []) as { section_id: string; time_limit_minutes: number | null; started_at: string | null }[]);
+  const startSectionWithId = startSection.bind(null, id);
+
   const deadlineMs = examDeadlineMs(startedAt, meta?.time_limit_minutes, extraMinutes);
 
   const totalQuestions = runnerSections.reduce((n, s) => n + s.questions.length, 0);
@@ -220,6 +226,8 @@ export default async function TakeAssessmentPage({ params }: { params: Promise<{
         submitAction={submitWithId}
         saveDraftAction={saveDraftWithId}
         logIntegrityAction={logIntegrityWithId}
+        sectionTimers={sectionTimers}
+        startSectionAction={startSectionWithId}
         serverNowMs={serverNow}
         serverDraft={serverDraft}
         watermarkLabel={user.email || "confidential"}
@@ -242,6 +250,8 @@ export default async function TakeAssessmentPage({ params }: { params: Promise<{
       submitAction={submitWithId}
       saveDraftAction={saveDraftWithId}
         logIntegrityAction={logIntegrityWithId}
+        sectionTimers={sectionTimers}
+        startSectionAction={startSectionWithId}
       serverNowMs={serverNow}
       serverDraft={serverDraft}
       watermarkLabel={user.email || "confidential"}

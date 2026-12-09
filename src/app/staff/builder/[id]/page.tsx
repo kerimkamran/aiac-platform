@@ -9,6 +9,7 @@ import {
   deleteAssessment,
   updateAssessmentMeta,
   updateSectionTarget,
+  updateSectionTimeLimit,
   deleteSection,
   deleteQuestion,
   moveSection,
@@ -114,7 +115,8 @@ export default async function BuilderDetailPage({
   const [{ data: sections }, { data: competencies }, { data: invitees }, { data: proctoring }] = await Promise.all([
     supabase
       .from("assessment_sections")
-      .select("id, title, sequence, competency_id, target_score, competencies(name, category), questions(*)")
+      // * so the read works before and after 0038 adds time_limit_minutes.
+      .select("*, competencies(name, category), questions(*)")
       .eq("assessment_id", id)
       .order("sequence"),
     supabase.from("competencies").select("id, name, category").order("category").order("name"),
@@ -488,6 +490,25 @@ export default async function BuilderDetailPage({
                         className="w-14 bg-surface border border-line-control rounded-lg px-2 py-1 text-xs text-center focus:outline-none focus:ring-2 focus:ring-accent"
                       />
                       <button className="text-xs font-semibold text-accent-dark hover:underline">Set</button>
+                    </form>
+                    <form action={updateSectionTimeLimit.bind(null, section.id, id)} className="flex items-center gap-1.5">
+                      <label className="text-xs font-semibold text-muted" htmlFor={`minutes-${section.id}`}>
+                        Section time
+                      </label>
+                      <input
+                        id={`minutes-${section.id}`}
+                        name="section_minutes"
+                        type="number"
+                        min={1}
+                        max={240}
+                        disabled={locked}
+                        defaultValue={(section as { time_limit_minutes?: number | null }).time_limit_minutes ?? ""}
+                        placeholder="—"
+                        title="Minutes from when the candidate first opens this section. Blank: no section limit."
+                        className="w-14 bg-surface border border-line-control rounded-lg px-2 py-1 text-xs text-center focus:outline-none focus:ring-2 focus:ring-accent disabled:opacity-50"
+                      />
+                      <span className="text-xs text-muted">min</span>
+                      {!locked && <button className="text-xs font-semibold text-accent-dark hover:underline">Set</button>}
                     </form>
                     <form action={deleteSection.bind(null, section.id, id)}>
                       <ConfirmSubmitButton

@@ -1195,6 +1195,29 @@ export async function updateSectionTarget(sectionId: string, assessmentId: strin
   revalidatePath(`/staff/builder/${assessmentId}`);
 }
 
+// A section's own time limit (Batch 45, migration 0038). Blank = none. Like
+// the overall limit, it cannot change once candidates have started.
+export async function updateSectionTimeLimit(sectionId: string, assessmentId: string, formData: FormData) {
+  await requireStaff();
+  const supabase = await createClient();
+  const back = `/staff/builder/${assessmentId}`;
+  const raw = String(formData.get("section_minutes") || "").trim();
+  const minutes = raw === "" ? null : Number(raw);
+  if (minutes !== null && (!Number.isInteger(minutes) || minutes < 1 || minutes > 240)) {
+    redirect(`${back}?error=` + encodeURIComponent("Section time must be a whole number of minutes from 1 to 240, or blank for none.") + `&field=target_score-${sectionId}`);
+  }
+  const { data: lockedData } = await supabase.rpc("assessment_is_locked", { p_assessment_id: assessmentId });
+  if (lockedData === true) redirect(`${back}?error=` + encodeURIComponent("Candidates have started this test, so its time limits can no longer change."));
+  const { error } = await supabase.from("assessment_sections").update({ time_limit_minutes: minutes }).eq("id", sectionId).eq("assessment_id", assessmentId);
+  if (error) {
+    redirect(
+      `${back}?error=` +
+        encodeURIComponent(/time_limit_minutes/.test(error.message) ? "Section time limits need database migration 0038. Ask the Super Admin to run it." : error.message)
+    );
+  }
+  revalidatePath(back);
+}
+
 // Clones an assessment -- sections (including targets), questions, weights,
 // proctoring settings -- as a fresh draft. Regenerating via AI produces
 // different content and burns tokens; duplicating preserves a known-good

@@ -5,6 +5,7 @@ import { createClient } from "@/lib/supabase/client";
 import { Card, Icon } from "@/components/ui";
 import { buttonClass } from "@/components/ui/Button";
 import { AssessmentRunner, type RunnerSection } from "./runner";
+import type { SectionTimer } from "@/lib/section-timer";
 import type { Dict } from "@/i18n/en";
 import type { Lang } from "@/i18n";
 import { CoverDetector, FRAME_SAMPLE_MS, isFrameBlank } from "@/lib/integrity";
@@ -62,8 +63,12 @@ export function ProctoredAssessmentRunner({
   lang,
   text,
   logIntegrityAction,
+  sectionTimers,
+  startSectionAction,
 }: {
   logIntegrityAction?: LogIntegrityAction;
+  sectionTimers?: Record<string, SectionTimer>;
+  startSectionAction?: (sectionId: string) => Promise<number | null>;
   saveDraftAction?: (answers: Record<string, string>) => Promise<boolean>;
   serverNowMs?: number;
   serverDraft?: Record<string, string> | null;
@@ -474,6 +479,8 @@ export function ProctoredAssessmentRunner({
     {/* Hidden: only read for the covered-camera check, never shown or stored. */}
     <video ref={videoRef} muted playsInline autoPlay aria-hidden className="sr-only" />
     <AssessmentRunner
+      sectionTimers={sectionTimers}
+      startSectionAction={startSectionAction}
       logIntegrityAction={logIntegrityAction}
       integrityBanner={cameraBanner}
       onQuestionIndexChange={onQuestionIndexChange}

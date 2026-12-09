@@ -14,6 +14,7 @@ import { BLUR_CONFIRM_MS, LeaveTracker } from "@/lib/integrity";
 import { useIntegrityLog, type LogIntegrityAction } from "./use-integrity-log";
 import { isMcqAnswerComplete, type ResponseFormat } from "@/lib/response-format";
 import { BestWorstOptions, RateAllOptions } from "./FormatOptions";
+import { isSectionLocked, nextOpenStep, sectionSecondsLeft, type SectionTimer } from "@/lib/section-timer";
 
 export type RunnerSection = {
   id: string;
@@ -29,7 +30,7 @@ function isStepAnswered(q: RunnerSection["questions"][number], value: string | u
   return (value || "").trim().length > 0;
 }
 
-type Step = { sectionTitle: string; sectionIndex: number; q: RunnerSection["questions"][number] };
+type Step = { sectionTitle: string; sectionIndex: number; sectionId: string; q: RunnerSection["questions"][number] };
 
 // Local draft: answers and flags are kept on this device until submit. The
 // server only sees them on submit (see actions.ts). The key includes the
@@ -144,7 +145,15 @@ export function AssessmentRunner({
   logIntegrityAction,
   integrityBanner,
   onQuestionIndexChange,
+  sectionTimers: initialSectionTimers,
+  startSectionAction,
 }: {
+  // Batch 45: time limits per section, keyed by section id, with the start
+  // the server recorded. Absent or empty = no section limits.
+  sectionTimers?: Record<string, SectionTimer>;
+  // Records the first opening of a timed section on the server and returns
+  // its start (ms, server clock), or null when it could not be recorded.
+  startSectionAction?: (sectionId: string) => Promise<number | null>;
   caId: string;
   // Live integrity flags (Batch 31): sends each event to the server. Absent
   // in tests; the screen still warns the candidate.
@@ -178,7 +187,7 @@ export function AssessmentRunner({
   // inherits the page's own (English) lang, which is already correct.
   const contentLangAttr = contentLanguage && contentLanguage !== "en" ? { lang: contentLanguage } : {};
   const steps: Step[] = useMemo(
-    () => sections.flatMap((s, si) => s.questions.map((q) => ({ sectionTitle: s.title, sectionIndex: si, q }))),
+    () => sections.flatMap((s, si) => s.questions.map((q) => ({ sectionTitle: s.title, sectionIndex: si, sectionId: s.id, q }))),
     [sections]
   );
   const total = steps.length;
@@ -453,12 +462,53 @@ export function AssessmentRunner({
     idxRef.current = idx;
     onQuestionIndexChange?.(idx);
   }, [idx, onQuestionIndexChange]);
+  /* Section timers (Batch 45): a timed section starts when the candidate
+     first opens one of its questions (recorded on the server) and locks on
+     this screen when its time is over. The overall deadline is unchanged. */
+  const [sectionTimers, setSectionTimers] = useState<Record<string, SectionTimer>>(initialSectionTimers ?? {});
+  const startingRef = useRef<Set<string>>(new Set());
+  const sectionOf = useMemo(() => new Map(steps.map((s) => [s.q.id, s.sectionId])), [steps]);
+  const sectionLocked = useCallback((sectionId: string) => isSectionLocked(sectionTimers[sectionId], nowMs), [sectionTimers, nowMs]);
+  const currentTimer = current ? sectionTimers[current.sectionId] : undefined;
+  const currentSectionLocked = !!current && sectionLocked(current.sectionId);
+  const answerLocked = tabLocked || currentSectionLocked;
+  const sectionSecs = sectionSecondsLeft(currentTimer, nowMs);
+  useEffect(() => {
+    if (!restored || !current || reviewing || tabLocked) return;
+    const t = sectionTimers[current.sectionId];
+    if (!t || t.startedAtMs !== null || startingRef.current.has(current.sectionId)) return;
+    const sid = current.sectionId;
+    startingRef.current.add(sid);
+    const localStart = Date.now() + clockOffsetRef.current;
+    const record = (at: number) => setSectionTimers((cur) => (cur[sid]?.startedAtMs != null ? cur : { ...cur, [sid]: { ...cur[sid], startedAtMs: at } }));
+    // The local start shows the clock at once; the server's start replaces it.
+    record(localStart);
+    if (startSectionAction) {
+      startSectionAction(sid)
+        .then((at) => {
+          if (typeof at === "number") setSectionTimers((cur) => ({ ...cur, [sid]: { ...cur[sid], startedAtMs: at } }));
+        })
+        .catch(() => {});
+    }
+  }, [current, restored, reviewing, tabLocked, sectionTimers, startSectionAction]);
+  // When the open question's section runs out, move to the next open one,
+  // or to the review screen when none is left.
+  useEffect(() => {
+    if (!currentSectionLocked || reviewing) return;
+    const next = nextOpenStep(steps, idx, sectionLocked);
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- moving on is the effect of the section closing
+    if (next === null) setReviewing(true);
+    else setIdx(next);
+  }, [currentSectionLocked, reviewing, steps, idx, sectionLocked]);
+
   const set = useCallback(
     (qid: string, val: string) => {
       if (tabLocked) return;
+      const sid = sectionOf.get(qid);
+      if (sid && isSectionLocked(sectionTimers[sid], Date.now() + clockOffsetRef.current)) return;
       setDraft((d) => ({ ...d, answers: { ...d.answers, [qid]: val } }));
     },
-    [tabLocked]
+    [tabLocked, sectionOf, sectionTimers]
   );
   const toggleFlag = useCallback(
     (qid: string) => {
@@ -824,6 +874,21 @@ export function AssessmentRunner({
               </button>
             </div>
 
+            {currentTimer && (
+              <p
+                className={`mb-4 rounded-card px-4 py-2.5 text-sm ${
+                  currentSectionLocked ? "bg-critical-soft text-foreground" : sectionSecs !== null && sectionSecs < LOW_TIME_SECONDS ? "bg-warning-soft text-foreground" : "bg-surface-sunken text-muted"
+                }`}
+                role="status"
+              >
+                {currentSectionLocked
+                  ? text.sectionTimeOver
+                  : sectionSecs !== null
+                    ? fillText(text.sectionTimeLeft, { time: formatClock(sectionSecs) })
+                    : fillText(text.sectionTimed, { n: Math.round(currentTimer.limitMs / 60_000) })}
+              </p>
+            )}
+
             <h2 className="mb-8 text-xl font-semibold leading-relaxed text-foreground" {...contentLangAttr}>
               {current.q.prompt}
             </h2>
@@ -834,7 +899,7 @@ export function AssessmentRunner({
                 options={current.q.options}
                 value={answers[current.q.id] || ""}
                 onChange={(next) => set(current.q.id, next)}
-                disabled={tabLocked}
+                disabled={answerLocked}
                 text={text}
                 contentLangAttr={contentLangAttr}
               />
@@ -845,7 +910,7 @@ export function AssessmentRunner({
                 options={current.q.options}
                 value={answers[current.q.id] || ""}
                 onChange={(next) => set(current.q.id, next)}
-                disabled={tabLocked}
+                disabled={answerLocked}
                 text={text}
                 contentLangAttr={contentLangAttr}
               />
@@ -857,7 +922,7 @@ export function AssessmentRunner({
                     <label
                       key={opt.key}
                       className={`flex min-h-16 items-center gap-4 rounded-card border px-4 py-3.5 transition-colors has-[:focus-visible]:ring-[3px] has-[:focus-visible]:ring-accent ${
-                        tabLocked ? "cursor-not-allowed opacity-50" : "cursor-pointer"
+                        answerLocked ? "cursor-not-allowed opacity-50" : "cursor-pointer"
                       } ${selected ? "border-brand bg-accent-soft ring-1 ring-brand" : "border-line bg-surface hover:border-line-strong"}`}
                     >
                       <input
@@ -865,7 +930,7 @@ export function AssessmentRunner({
                         name={`q_${current.q.id}`}
                         value={opt.key}
                         checked={selected}
-                        disabled={tabLocked}
+                        disabled={answerLocked}
                         onChange={() => set(current.q.id, opt.key)}
                         className="sr-only"
                       />
@@ -893,7 +958,7 @@ export function AssessmentRunner({
                   id={`answer-${current.q.id}`}
                   value={answers[current.q.id] || ""}
                   onChange={(e) => set(current.q.id, e.target.value)}
-                  disabled={tabLocked}
+                  disabled={answerLocked}
                   rows={9}
                   placeholder={text.placeholder}
                   className="w-full resize-y rounded-card border border-line-control bg-surface px-4 py-3.5 text-base leading-relaxed text-foreground placeholder:text-muted focus:border-accent focus:outline-none focus:ring-[3px] focus:ring-accent disabled:cursor-not-allowed disabled:opacity-50"

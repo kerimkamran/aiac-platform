@@ -33,6 +33,21 @@ export async function saveDraft(candidateAssessmentId: string, answers: Record<s
   }
 }
 
+// Records the first opening of a timed section (Batch 45) with the server's
+// clock and returns its start in ms, or null. Ownership and the open status
+// are checked in start_section (0038). Never throws.
+export async function startSection(candidateAssessmentId: string, sectionId: string): Promise<number | null> {
+  try {
+    const supabase = await createClient();
+    const { data, error } = await supabase.rpc("start_section", { p_candidate_assessment_id: candidateAssessmentId, p_section_id: sectionId });
+    if (error || typeof data !== "string") return null;
+    const at = Date.parse(data);
+    return Number.isFinite(at) ? at : null;
+  } catch {
+    return null;
+  }
+}
+
 // Live integrity flags (Batch 31). Logs one event for the candidate's own
 // attempt through log_integrity_event (ownership, status, bounds and a rate
 // limit are checked in the database). Returns false only when it is worth
