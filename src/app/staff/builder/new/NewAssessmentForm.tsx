@@ -3,7 +3,8 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { generateDraft, type AssessmentPurpose, type DraftInput, type DraftResult } from "../actions";
+import { generateDraft, suggestCompetencies, type AssessmentPurpose, type DraftInput, type DraftResult } from "../actions";
+import type { TestType } from "@/lib/competency-admin";
 import { LEVELS, LEVEL_KEYS, includesLeadership, type LevelKey } from "@/lib/levels";
 import { CONTEXT_BUDGET_CHARS, INSTRUCTIONS_MAX_CHARS, JD_MAX_CHARS, NOTES_MAX_CHARS } from "@/lib/ai-context";
 import { RoleLevelPicker } from "./RoleLevelPicker";
@@ -34,6 +35,8 @@ const STEPS = ["Role and level", "What to measure", "Help the AI", "Check and cr
 const LAST_STEP = STEPS.length - 1;
 
 type Saved = {
+  testType?: TestType;
+  useStrategy?: boolean;
   jobTitle: string;
   levels: LevelKey[];
   ctx: RoleContext;
@@ -77,7 +80,9 @@ export function NewAssessmentForm({
   quota,
   jobFamilies = [],
   familyLinks = [],
+  hasStrategy = false,
 }: {
+  hasStrategy?: boolean;
   jobFamilies?: JobFamily[];
   familyLinks?: FamilyLink[];
   competencies: CatalogCompetency[];
@@ -89,6 +94,11 @@ export function NewAssessmentForm({
 }) {
   const router = useRouter();
 
+  const [testType, setTestType] = useState<TestType>("position");
+  const [useStrategy, setUseStrategy] = useState(true);
+  const [reasons, setReasons] = useState<Record<string, string>>({});
+  const [suggestNote, setSuggestNote] = useState<string | null>(null);
+  const [suggesting, setSuggesting] = useState(false);
   const [jobTitle, setJobTitle] = useState("");
   const [levels, setLevels] = useState<LevelKey[]>([]);
   const [ctx, setCtx] = useState<RoleContext>(EMPTY_ROLE_CONTEXT);
@@ -126,6 +136,8 @@ export function NewAssessmentForm({
       const raw = window.sessionStorage.getItem(STORAGE_KEY);
       if (raw) {
         const saved = JSON.parse(raw) as Partial<Saved>;
+        if (saved.testType === "general" || saved.testType === "position") setTestType(saved.testType);
+        if (typeof saved.useStrategy === "boolean") setUseStrategy(saved.useStrategy);
         if (saved.jobTitle !== undefined) setJobTitle(saved.jobTitle);
         if (saved.levels) setLevels(saved.levels);
         if (saved.ctx) setCtx(saved.ctx);
@@ -154,12 +166,12 @@ export function NewAssessmentForm({
   useEffect(() => {
     if (!restored) return;
     try {
-      const saved: Saved = { jobTitle, levels, ctx, instructions, oneOffs, competencyIds, length, mix, purpose, language, engine, customTitle, difficulty, answerFormat };
+      const saved: Saved = { testType, useStrategy, jobTitle, levels, ctx, instructions, oneOffs, competencyIds, length, mix, purpose, language, engine, customTitle, difficulty, answerFormat };
       window.sessionStorage.setItem(STORAGE_KEY, JSON.stringify(saved));
     } catch {
       // ignore
     }
-  }, [restored, jobTitle, levels, ctx, instructions, oneOffs, competencyIds, length, mix, purpose, language, engine, customTitle, difficulty, answerFormat]);
+  }, [restored, testType, useStrategy, jobTitle, levels, ctx, instructions, oneOffs, competencyIds, length, mix, purpose, language, engine, customTitle, difficulty, answerFormat]);
 
   // Choosing a manager-or-above level seeds Leadership competencies once.
   function changeLevels(next: LevelKey[]) {
@@ -186,8 +198,42 @@ export function NewAssessmentForm({
   const fallbackEngine = defaultUsable ? null : engines.find((e) => e.enabled && e.configured)?.key ?? null;
   const effectiveEngine: EngineKey | "" = engine || fallbackEngine || "";
 
+  const general = testType === "general";
+  // What the drafts are called in progress and links.
+  const draftName = general ? "General competency test" : jobTitle.trim();
+
+  // "Choose and rank for me": the AI picks and ranks competencies for this
+  // test from the catalogue, the company strategy and the HR priorities.
+  async function chooseForMe() {
+    if (levels.length === 0) {
+      setFormError("Choose a level in step 1 first.");
+      return;
+    }
+    setFormError(null);
+    setSuggesting(true);
+    try {
+      const top = sortLevels(levels)[sortLevels(levels).length - 1];
+      const r = await suggestCompetencies({ testType, jobTitle: jobTitle.trim(), level: top, purpose, max: Math.min(MAX_COMPETENCIES, 8), useStrategy: hasStrategy && useStrategy });
+      if (!r.ok) {
+        setFormError(r.error);
+        return;
+      }
+      leadershipSeeded.current = true;
+      setCompetencyIds(r.ids);
+      setReasons(r.reasons);
+      setSuggestNote(
+        r.note ??
+          `Chosen and ranked by the AI${r.strategyUsed ? " for the company strategy" : ""}. The order is the order of the sections. Change anything you like.`
+      );
+    } catch {
+      setFormError("The suggestion didn't arrive. Try again, or choose by hand.");
+    } finally {
+      setSuggesting(false);
+    }
+  }
+
   function validate(): string | null {
-    if (jobTitle.trim().length < 2) return "Type the job title first.";
+    if (!general && jobTitle.trim().length < 2) return "Type the job title first.";
     if (levels.length === 0) return "Choose at least one level.";
     if (includedCombos.length > MAX_COMBINATIONS) return `Generate at most ${MAX_COMBINATIONS} drafts at a time.`;
     if (competencyIds.length === 0) return "Choose at least one competency.";
@@ -201,7 +247,7 @@ export function NewAssessmentForm({
   // about the thing on screen and not about a card they cannot see.
   function stepError(from: number): string | null {
     if (from === 0) {
-      if (jobTitle.trim().length < 2) return "Type the job title first.";
+      if (!general && jobTitle.trim().length < 2) return "Type the job title first.";
       if (levels.length === 0) return "Choose at least one level.";
     }
     if (from === 1 && competencyIds.length === 0) return "Choose at least one competency.";
@@ -239,7 +285,9 @@ export function NewAssessmentForm({
     return {
       batchId: batchId.current,
       idempotencyKey: `${batchId.current}:${combo.key}:${attempt}`,
-      vacancyTitle: jobTitle.trim(),
+      vacancyTitle: general ? "" : jobTitle.trim(),
+      testType,
+      useStrategy: hasStrategy ? useStrategy : false,
       level: combo.level,
       purpose,
       language,
@@ -250,7 +298,7 @@ export function NewAssessmentForm({
       answerFormat: answerFormat || defaultFormatFor(combo.level),
       engine: effectiveEngine || null,
       instructions,
-      jobDescription: ctx.jobDescription,
+      jobDescription: general ? "" : ctx.jobDescription,
       notes: ctx.notes,
       // One-off files used to be shown but never sent. Both kinds go to the AI now.
       files: [...ctx.files, ...oneOffs],
@@ -337,7 +385,8 @@ export function NewAssessmentForm({
 
   const contextEngine = engines.find((e) => e.key === (effectiveEngine || defaultEngine));
   const started = Object.keys(jobs).length > 0;
-  const chosenCompetencies = competencies.filter((c) => competencyIds.includes(c.id));
+  // In the chosen order: the order of the sections.
+  const chosenCompetencies = competencyIds.map((id) => competencies.find((c) => c.id === id)).filter((c): c is CatalogCompetency => !!c);
   const engineName = engines.find((e) => e.key === (effectiveEngine || defaultEngine))?.displayName ?? (effectiveEngine || defaultEngine);
 
   return (
@@ -358,10 +407,37 @@ export function NewAssessmentForm({
         </div>
       )}
 
-      {step === 0 && <RoleLevelPicker jobTitle={jobTitle} setJobTitle={setJobTitle} levels={levels} setLevels={changeLevels} />}
+      {step === 0 && <RoleLevelPicker testType={testType} setTestType={setTestType} jobTitle={jobTitle} setJobTitle={setJobTitle} levels={levels} setLevels={changeLevels} />}
+
+      {step === 1 && (
+        <section className="rounded-card border border-line bg-surface p-5 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <p className="font-bold text-foreground text-sm">Let the AI choose and rank</p>
+              <p className="text-xs text-muted">
+                It picks the competencies that matter most for this {general ? "general test" : "position"} and level
+                {hasStrategy ? ", focused on the company strategy" : ""}, and puts the most important first. Optional.
+              </p>
+            </div>
+            <button type="button" onClick={() => void chooseForMe()} disabled={suggesting} className={buttonClass({ variant: "secondary", size: "md" })}>
+              {suggesting ? "Choosing…" : "Choose and rank for me"}
+            </button>
+          </div>
+          {hasStrategy ? (
+            <label className="flex items-center gap-2 text-sm cursor-pointer">
+              <input type="checkbox" checked={useStrategy} onChange={(e) => setUseStrategy(e.target.checked)} className="w-4 h-4 accent-[color:var(--brand)]" />
+              Focus the questions on the company strategy
+            </label>
+          ) : (
+            <p className="text-xs text-muted">No company strategy is set. An admin can add one in Settings, Competencies and strategy.</p>
+          )}
+          {suggestNote && <p className="text-xs text-accent-dark">{suggestNote}</p>}
+        </section>
+      )}
 
       {step === 1 && (
         <MeasureCard
+          reasons={reasons}
           competencies={competencies}
           competencyIds={competencyIds}
           setCompetencyIds={setCompetencyIds}
@@ -399,6 +475,7 @@ export function NewAssessmentForm({
           oneOffs={oneOffs}
           setOneOffs={setOneOffs}
           contextEngine={contextEngine}
+          general={general}
         />
       )}
 
@@ -412,12 +489,20 @@ export function NewAssessmentForm({
               </span>
             </header>
             <dl className="grid sm:grid-cols-[10rem_1fr] gap-x-4 gap-y-2.5 text-sm">
-              <dt className="text-muted">Job title</dt>
-              <dd className="font-semibold text-foreground">{jobTitle.trim()}</dd>
+              <dt className="text-muted">Type</dt>
+              <dd className="font-semibold text-foreground">{general ? "General (competencies only)" : "For a position"}</dd>
+              {!general && (
+                <>
+                  <dt className="text-muted">Job title</dt>
+                  <dd className="font-semibold text-foreground">{jobTitle.trim()}</dd>
+                </>
+              )}
               <dt className="text-muted">Levels</dt>
               <dd className="text-foreground">{sortLevels(levels).map((l) => LEVELS[l].label).join(", ")}</dd>
               <dt className="text-muted">Measures</dt>
               <dd className="text-foreground">{chosenCompetencies.map((c) => c.name).join(", ")}</dd>
+              <dt className="text-muted">Company strategy</dt>
+              <dd className="text-foreground">{hasStrategy && useStrategy ? "The cases focus on it" : "Not used"}</dd>
               <dt className="text-muted">Purpose and length</dt>
               <dd className="text-foreground capitalize">
                 {purpose}, {length} (about {questionTotalFor(length, competencyIds.length)} questions)
@@ -463,7 +548,7 @@ export function NewAssessmentForm({
             </div>
           )}
 
-          <GenerationProgress combos={includedCombos} jobTitle={jobTitle.trim()} jobs={jobs} running={running} onRetry={retry} />
+          <GenerationProgress combos={includedCombos} jobTitle={draftName} jobs={jobs} running={running} onRetry={retry} />
 
           {allFinished && doneJobs.length > 1 && (
             <section className="rounded-card border border-line bg-surface p-5">
@@ -473,7 +558,7 @@ export function NewAssessmentForm({
                 {doneJobs.map(([key, j]) => (
                   <li key={key}>
                     <Link href={`/staff/builder/${j.assessmentId}`} className="text-sm text-accent-dark hover:underline">
-                      {jobTitle.trim()} — {LEVELS[combos.find((c) => c.key === key)!.level].label}
+                      {draftName} — {LEVELS[combos.find((c) => c.key === key)!.level].label}
                     </Link>
                   </li>
                 ))}

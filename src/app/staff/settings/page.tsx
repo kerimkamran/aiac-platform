@@ -61,6 +61,16 @@ export default async function SettingsPage({
 
       <Card className="p-6 mb-6 flex flex-wrap items-center justify-between gap-3">
         <div>
+          <p className="text-sm font-bold text-foreground">Competencies and strategy</p>
+          <p className="text-xs text-muted">Add, edit, remove and prioritise competencies; set the company strategy the AI focuses on.</p>
+        </div>
+        <Link href="/staff/settings/competencies" className={buttonClass({ variant: "secondary", size: "md" })}>
+          Manage competencies
+        </Link>
+      </Card>
+
+      <Card className="p-6 mb-6 flex flex-wrap items-center justify-between gap-3">
+        <div>
           <p className="text-sm font-bold text-foreground">Job families</p>
           <p className="text-xs text-muted">Group the Functional competencies by job family for New test.</p>
         </div>

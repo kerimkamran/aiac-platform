@@ -7,6 +7,7 @@ import { FAILURE_TYPES, isFailureType, isValidOptionScore, MAX_OPTION_RATIONALE,
 import { formatKeyProblem, type ResponseFormat } from "@/lib/response-format";
 import type { CriticStats, QuestionQuality } from "@/lib/critic";
 import { agentPromptBlock, type GoldExample } from "@/lib/expert-agent";
+import { GENERAL_TEST_RULES, priorityLine, strategyBlock, type TestType } from "@/lib/competency-admin";
 
 export { extractJson };
 
@@ -16,6 +17,8 @@ export type CompetencyForPrompt = {
   category: string;
   description: string | null;
   indicators: { level: string; indicator_text: string }[];
+  // Batch 48: the HR team's priority (1 high, 2 normal, 3 low).
+  priority?: number | null;
 };
 
 // A generated option. Graded keys (Batch 36): every option has a score
@@ -242,7 +245,15 @@ export type GenerationOptions = {
   // The Expert Agent's active version (Batch 43): the Super Admin's house
   // standard and gold examples. Left out = the built-in standard only.
   agent?: { additions: string; gold: GoldExample[] } | null;
+  // Batch 48: a general test has no job title; the strategy steers the cases.
+  testType?: TestType;
+  strategy?: string | null;
 };
+
+/** The strategy and general-test blocks, for every writer prompt. */
+export function organisationBlock(options: Pick<GenerationOptions, "testType" | "strategy">): string {
+  return [options.testType === "general" ? GENERAL_TEST_RULES : "", strategyBlock(options.strategy)].filter(Boolean).join("\n\n");
+}
 
 /** The difficulty a generation runs at: the chosen one, or the level's default. */
 export function difficultyOf(options: Pick<GenerationOptions, "level" | "difficulty">): Difficulty {
@@ -318,7 +329,7 @@ ${CASE_DESIGN_PLAYBOOK}
 ${DILEMMA_RULES}
 
 ${levelAndDifficultyBlock(options)}
-${agentPromptBlock(options.agent, options.level) ? `\n${agentPromptBlock(options.agent, options.level)}\n` : ""}
+${agentPromptBlock(options.agent, options.level) ? `\n${agentPromptBlock(options.agent, options.level)}\n` : ""}${organisationBlock(options) ? `\n${organisationBlock(options)}\n` : ""}
 ${purposeLine[options.purpose]}
 ${MIX_INSTRUCTION[options.mix]}
 ${formatRules(options.answerFormat) ? `\n${formatRules(options.answerFormat)}\n` : ""}${optionDraftingRules(optionDraftsFor(options)) ? `\n${optionDraftingRules(optionDraftsFor(options))}\n` : ""}${usesCaseFiles(options) ? `\n${CASE_FILE_RULES}\n` : ""}
@@ -447,14 +458,17 @@ function contextBlocks(context: ContextItem[]): string {
   return `\n\nRole information supplied by the HR team:\n${blocks.join("\n\n")}`;
 }
 
-function buildUserPrompt(competencies: CompetencyForPrompt[], options: GenerationOptions): string {
-  const positionLine = options.position
-    ? `Job title: ${options.position.title}\n`
-    : "";
+export function buildUserPrompt(competencies: CompetencyForPrompt[], options: GenerationOptions): string {
+  const positionLine =
+    options.testType === "general"
+      ? "Test type: general competency test (no single job title)\n"
+      : options.position
+        ? `Job title: ${options.position.title}\n`
+        : "";
   const blocks = competencies
     .map(
       (c) =>
-        `Competency code: ${c.code}\nName: ${c.name}\nCategory: ${c.category}\nDescription: ${c.description || "(none provided)"}\nBehavioral indicators:\n${indicatorLines(c, options.level)}`
+        `Competency code: ${c.code}\nName: ${c.name}\nCategory: ${c.category}\n${priorityLine(c.priority) ? `${priorityLine(c.priority)}\n` : ""}Description: ${c.description || "(none provided)"}\nBehavioral indicators:\n${indicatorLines(c, options.level)}`
     )
     .join("\n\n");
 
@@ -962,6 +976,7 @@ ${DILEMMA_RULES}
 
 ${levelAndDifficultyBlock(options)}
 ${agentPromptBlock(options.agent, options.level)}
+${organisationBlock(options)}
 ${options.purpose === "development" ? "The assessment is for development feedback." : ""}
 
 Rules you must follow:

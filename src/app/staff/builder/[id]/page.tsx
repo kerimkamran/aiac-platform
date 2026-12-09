@@ -122,7 +122,8 @@ export default async function BuilderDetailPage({
       .select("*, competencies(name, category), questions(*)")
       .eq("assessment_id", id)
       .order("sequence"),
-    supabase.from("competencies").select("id, name, category").order("category").order("name"),
+    // * so this works before and after 0041 adds active.
+    supabase.from("competencies").select("*").order("category").order("name"),
     supabase
       .from("candidate_assessments")
       .select("id, status, candidate_id, candidate:profiles!candidate_assessments_candidate_id_fkey(full_name, email)")
@@ -130,7 +131,10 @@ export default async function BuilderDetailPage({
     supabase.from("proctoring_settings").select("camera_enabled, storage_backend").eq("assessment_id", id).maybeSingle(),
   ]);
 
-  const compList = (competencies || []) as { id: string; name: string; category: string }[];
+  // Removed competencies (0041) are hidden from new sections and questions.
+  const compList = ((competencies || []) as { id: string; name: string; category: string; active?: boolean | null }[])
+    .filter((c) => c.active !== false)
+    .map((c) => ({ id: c.id, name: c.name, category: c.category }));
   // Shared cases (Batch 46). Empty before migration 0039.
   const { data: caseRows } = await supabase.from("case_files").select("id, title, body").eq("assessment_id", id);
   const caseById = new Map(((caseRows || []) as CaseFileRow[]).map((c) => [c.id, c]));
@@ -152,7 +156,7 @@ export default async function BuilderDetailPage({
 
   // The brief card: where this draft came from and what context the engine
   // was given. Counts and labels only; the context text is never shown here.
-  const brief = assessment as { target_level?: string | null; difficulty?: string | null; vacancy_title?: string | null; engine?: string | null; content_language?: string | null; generated_at?: string | null; generated_by?: string | null };
+  const brief = assessment as { target_level?: string | null; difficulty?: string | null; vacancy_title?: string | null; test_type?: string | null; engine?: string | null; content_language?: string | null; generated_at?: string | null; generated_by?: string | null };
   const { data: briefRun } = await supabase
     .from("generation_runs")
     .select("context_snapshot, engine, created_at")
@@ -387,8 +391,8 @@ export default async function BuilderDetailPage({
         </p>
         <dl className="grid sm:grid-cols-2 gap-x-6 gap-y-3 text-sm">
           <div>
-            <dt className="text-xs font-semibold text-muted">Job title / vacancy</dt>
-            <dd className="font-medium text-foreground">{brief.vacancy_title || "Not set"}</dd>
+            <dt className="text-xs font-semibold text-muted">{brief.test_type === "general" ? "Type" : "Job title / vacancy"}</dt>
+            <dd className="font-medium text-foreground">{brief.test_type === "general" ? "General competency test (no job title)" : brief.vacancy_title || "Not set"}</dd>
           </div>
           <div>
             <dt className="text-xs font-semibold text-muted">Level</dt>
