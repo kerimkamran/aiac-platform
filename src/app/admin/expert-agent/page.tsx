@@ -10,7 +10,9 @@ import { loadAgentVersions } from "@/lib/expert-agent-server";
 import { MAX_ADDITIONS, MAX_GOLD, GOLD_IN_PROMPT } from "@/lib/expert-agent";
 import { requiresKeyCheck } from "@/lib/key-check";
 import { LEVELS } from "@/lib/levels";
-import { activateVersion, removeGoldExample, saveStandard, setRequireKeyCheck } from "./actions";
+import { activateVersion, removeGoldExample, saveStandard, setRequireKeyCheck, setRetireAfter } from "./actions";
+import { MAX_RETIRE_AFTER, MIN_RETIRE_AFTER, retireAfterOf } from "@/lib/exposure";
+import { Input } from "@/components/ui/Field";
 
 // The Expert Agent (quality standard section 8). Super Admin only: the
 // /admin layout redirects everyone else and every action checks again.
@@ -72,6 +74,23 @@ export default async function ExpertAgentPage() {
         </p>
         <form action={setRequireKeyCheck} className="flex flex-wrap items-center gap-4">
           <Checkbox name="require_key_check" defaultChecked={requireKey} label="Require the expert key check" />
+          <SubmitButton size="sm" pendingLabel="Saving…">
+            Save
+          </SubmitButton>
+        </form>
+      </Card>
+
+      <Card className="p-5 mb-6">
+        <h2 className="font-bold text-foreground mb-1">Retire questions after</h2>
+        <p className="text-sm text-muted mb-3">
+          Once this many candidates have started a test, its page and item statistics recommend a parallel version, because questions leak once many
+          people have seen them.
+        </p>
+        <form action={setRetireAfter} className="flex flex-wrap items-center gap-3">
+          <label className="flex items-center gap-2 text-sm text-foreground">
+            <Input name="retire_after" type="number" min={MIN_RETIRE_AFTER} max={MAX_RETIRE_AFTER} defaultValue={retireAfterOf(quality?.value)} className="w-28" />
+            candidates
+          </label>
           <SubmitButton size="sm" pendingLabel="Saving…">
             Save
           </SubmitButton>

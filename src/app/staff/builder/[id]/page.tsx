@@ -16,6 +16,7 @@ import {
   updateQuestion,
   regenerateOneQuestion,
   createTranslatedVersion,
+  createParallelVersion,
   duplicateAssessment,
   setAssessmentArchived,
   requestPublishReview,
@@ -39,6 +40,7 @@ import { criticResultOf, editedCount, flaggedCount } from "@/lib/critic";
 import { CriticBadge } from "./CriticBadge";
 import { JudgeBadge } from "./JudgeBadge";
 import { loadKeyCheck } from "@/lib/key-check-server";
+import { exposureCount, exposureState, retireAfterOf } from "@/lib/exposure";
 import { disputedCount, judgeResultOf } from "@/lib/judges";
 import { suggestedTimeMinutes, timedQuestionFromRow } from "@/lib/time-estimate";
 
@@ -124,6 +126,11 @@ export default async function BuilderDetailPage({
   ]);
 
   const compList = (competencies || []) as { id: string; name: string; category: string }[];
+  // Batch 44: how many candidates have seen these items, against the limit.
+  const { data: qualitySettings } = await supabase.from("app_settings").select("value").eq("key", "quality").maybeSingle();
+  const retireAfter = retireAfterOf(qualitySettings?.value);
+  const seenBy = exposureCount((invitees || []) as { status: string }[]);
+  const exposure = exposureState(seenBy, retireAfter);
 
   // The brief card: where this draft came from and what context the engine
   // was given. Counts and labels only; the context text is never shown here.
@@ -315,6 +322,19 @@ export default async function BuilderDetailPage({
         </p>
       )}
 
+      {exposure !== "fresh" && (
+        <div className={`rounded-xl px-4 py-3 mb-6 text-sm ${exposure === "over" ? "bg-critical-soft" : "bg-warning-soft"}`}>
+          <p className="font-semibold text-foreground">
+            {seenBy} candidates have seen these questions (limit {retireAfter}).
+          </p>
+          <p className="text-foreground mt-0.5">
+            {exposure === "over"
+              ? "Questions leak once many people have seen them. Make a parallel version, run its expert key check, then archive this test."
+              : "This test is close to its limit. Prepare a parallel version now so it is ready in time."}
+          </p>
+        </div>
+      )}
+
       <Card className="p-5 mb-6 flex flex-wrap items-center gap-3">
         <p className="text-sm font-bold text-foreground mr-auto">Reuse</p>
         <form action={duplicateAssessment.bind(null, id)}>
@@ -328,6 +348,15 @@ export default async function BuilderDetailPage({
             </SubmitButton>
           </form>
         ))}
+        <form action={createParallelVersion.bind(null, id)}>
+          <SubmitButton variant="secondary" disabled={questionCount === 0} pendingLabel="Rewriting… about a minute">
+            Make a parallel version
+          </SubmitButton>
+        </form>
+        <p className="basis-full text-xs text-muted">
+          A parallel version keeps every competency, decision and answer key but changes the setting, names and figures, so it can replace a test many
+          candidates have seen.
+        </p>
         <p className="basis-full text-xs text-muted">
           A translation keeps the same questions, options and answer key (scores and failure types), so candidates for the same vacancy get comparable tests. It is a new draft and needs its own review.
         </p>

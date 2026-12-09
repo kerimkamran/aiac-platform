@@ -8,6 +8,7 @@ import { getSessionProfile, logAudit, type SessionProfile } from "@/lib/authz";
 import { canManageEngines } from "@/lib/engine-rules";
 import { activateAgentVersion, saveAgentVersion } from "@/lib/expert-agent-server";
 import { MAX_ADDITIONS, addGold, removeGold, type GoldExample } from "@/lib/expert-agent";
+import { MAX_RETIRE_AFTER, MIN_RETIRE_AFTER } from "@/lib/exposure";
 import { isLevelKey } from "@/lib/levels";
 import type { KeyOption } from "@/lib/answer-key";
 
@@ -89,6 +90,22 @@ export async function setRequireKeyCheck(formData: FormData) {
   await logAudit({ module: "settings", action: "quality_require_key_check", details: { on } });
   revalidatePath(PAGE);
   back("done", on ? "Publishing now needs every key accepted by the experts." : "The expert key check is a warning only now.");
+}
+
+export async function setRetireAfter(formData: FormData) {
+  await requireSuperAdmin();
+  const n = Number(formData.get("retire_after"));
+  if (!Number.isInteger(n) || n < MIN_RETIRE_AFTER || n > MAX_RETIRE_AFTER) {
+    back("error", `Enter a whole number from ${MIN_RETIRE_AFTER} to ${MAX_RETIRE_AFTER}.`);
+  }
+  const admin = adminOrFail();
+  const { data } = await admin.from("app_settings").select("value").eq("key", "quality").maybeSingle();
+  const value = { ...((data?.value as Record<string, unknown> | null) ?? {}), retire_after: n };
+  const { error } = await admin.from("app_settings").upsert({ key: "quality", value }, { onConflict: "key" });
+  if (error) back("error", error.message);
+  await logAudit({ module: "settings", action: "quality_retire_after", details: { retire_after: n } });
+  revalidatePath(PAGE);
+  back("done", `Tests are flagged for a parallel version after ${n} candidates.`);
 }
 
 // Adds an item the experts accepted as a gold example. Called from the key

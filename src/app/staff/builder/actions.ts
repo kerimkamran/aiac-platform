@@ -6,7 +6,7 @@ import { logAudit, requireRole, requireStaff } from "@/lib/authz";
 import { redirect } from "next/navigation";
 import { revalidatePath } from "next/cache";
 import { assertCanGenerate, AiPolicyError, loadAiPolicy, type AiPolicy } from "@/lib/ai-policy";
-import { callEngine, type EngineKey } from "@/lib/ai-engine";
+import { callEngine, type EngineKey, type EngineUsage } from "@/lib/ai-engine";
 import { isEngineKey } from "@/lib/engine-rules";
 import { loadEngineConfig, type LoadedEngine } from "@/lib/engine-config";
 import {
@@ -14,7 +14,12 @@ import {
   POST_GENERATION_RESERVE_MS,
   regenerateQuestion,
   translateAssessmentText,
+  parallelAssessmentText,
+  mapWithConcurrency,
+  sumUsage,
   questionTotalFor,
+  type ParallelItem,
+  type ParallelResult,
   type AssessmentLength,
   type QuestionMix,
   type GenerationLanguage,
@@ -1725,4 +1730,191 @@ export async function createTranslatedVersion(assessmentId: string, formData: Fo
   await finishGenerationRun(supabase, runId, { assessmentId: created.id, usage: { ...translated.usage } });
   revalidatePath("/staff/builder");
   redirect(`/staff/builder/${created.id}?added=` + encodeURIComponent(`${suffix} version created. Review every question before publishing.`));
+}
+
+// Makes a parallel version of a test (Batch 44, quality standard section 10):
+// the same competencies, decisions, trade-offs and answer key, with a new
+// setting, names and figures. Use it when a test has been seen by many
+// candidates. Each section is rewritten in its own engine call, four at a
+// time, so a long test still fits in the page's time limit. Items the
+// rewrite could not change safely keep their original text, and the
+// reviewer is told how many. The copy is a new draft with no critic or
+// judge results: it needs its own review and expert key check.
+export async function createParallelVersion(assessmentId: string) {
+  const startedAt = Date.now();
+  const profile = await requireStaff();
+  const supabase = await createClient();
+  const back = `/staff/builder/${assessmentId}`;
+  function fail(message: string): never {
+    redirect(`${back}?error=` + encodeURIComponent(message));
+  }
+
+  let policy: AiPolicy;
+  try {
+    policy = await assertCanGenerate(supabase, profile.role, 1);
+  } catch (e) {
+    fail(e instanceof AiPolicyError ? e.message : "Generation isn't available right now.");
+    return;
+  }
+
+  const { data: src } = await supabase.from("assessments").select("*").eq("id", assessmentId).maybeSingle();
+  if (!src) fail("That assessment couldn't be found.");
+  const { data: sections } = await supabase
+    .from("assessment_sections")
+    .select("id, title, sequence, competency_id, target_score, questions(*)")
+    .eq("assessment_id", assessmentId)
+    .order("sequence");
+  const sectionList = sections || [];
+  type SrcQuestion = {
+    id: string;
+    question_type: string;
+    prompt: string;
+    options: KeyOption[] | null;
+    weight: number;
+    sequence: number;
+    competency_id: string | null;
+    response_format?: string | null;
+  };
+  const groups: ParallelItem[][] = sectionList
+    .map((s) =>
+      ((s.questions || []) as unknown as SrcQuestion[]).map((q) => ({
+        id: q.id,
+        prompt: q.prompt,
+        options: (q.options || []).map((o) => ({
+          text: o.text,
+          score: typeof o.score === "number" ? o.score : o.correct ? 100 : 0,
+          ...(o.failure_type ? { failure_type: o.failure_type } : {}),
+          ...(o.rationale ? { rationale: o.rationale } : {}),
+        })),
+      }))
+    )
+    .filter((g) => g.length > 0);
+  const total = groups.reduce((n, g) => n + g.length, 0);
+  if (total === 0) fail("There are no questions to rewrite yet.");
+
+  const engineKey = chooseEngine(src!.engine, policy.defaultEngine);
+  let engine: LoadedEngine;
+  try {
+    engine = await loadEngine(supabase, engineKey);
+  } catch (e) {
+    fail(e instanceof Error ? e.message : "The AI engine isn't available.");
+    return;
+  }
+  const level: LevelKey = isLevelKey(src!.target_level) ? src!.target_level : "manager";
+  const runId = await startGenerationRun(supabase, {
+    userId: profile.id,
+    engine: engineKey,
+    batchId: null,
+    idempotencyKey: null,
+    level,
+    contextSnapshot: { purpose: "parallel", contextSent: false, items: [] },
+  });
+
+  // Leave 20 s of the page's 120 s for saving.
+  const timeoutMs = Math.max(30_000, BUILDER_PAGE_MAX_DURATION_MS - 20_000 - (Date.now() - startedAt));
+  const settled = await mapWithConcurrency(groups, 4, (g) => parallelAssessmentText(engine.config, engine.apiKey, g, timeoutMs));
+  const rewritten: ParallelResult["questions"] = {};
+  const usages: EngineUsage[] = [];
+  for (const r of settled) {
+    if (r.status !== "fulfilled") continue;
+    Object.assign(rewritten, r.value.questions);
+    usages.push(r.value.usage);
+  }
+  const changed = Object.keys(rewritten).length;
+  if (changed === 0) {
+    await finishGenerationRun(supabase, runId, { error: "No item came back in a usable form." });
+    fail("The rewrite didn't come back in a usable form. Try again.");
+  }
+
+  const { data: existing } = await supabase.from("assessments").select("title").like("title", `${src!.title} (parallel %`);
+  const n = (existing?.length ?? 0) + 1;
+  const { data: org } = await supabase.from("organizations").select("id").limit(1).single();
+  const { data: created, error: createError } = await insertAssessmentRow(supabase, {
+    organization_id: org?.id,
+    title: `${src!.title} (parallel ${n})`,
+    description: src!.description,
+    time_limit_minutes: src!.time_limit_minutes,
+    ...(typeof (src as { time_limit_manual?: unknown }).time_limit_manual === "boolean"
+      ? { time_limit_manual: (src as { time_limit_manual: boolean }).time_limit_manual }
+      : {}),
+    created_by: profile.id,
+    status: "draft",
+    purpose: src!.purpose,
+    mode: src!.mode,
+    engine: engineKey,
+    generated_by: profile.id,
+    generated_at: new Date().toISOString(),
+    content_language: src!.content_language,
+    vacancy_title: src!.vacancy_title,
+    target_level: src!.target_level,
+    difficulty: isDifficulty(src!.difficulty) ? src!.difficulty : null,
+  });
+  if (createError || !created) {
+    await finishGenerationRun(supabase, runId, { error: createError?.message || "Couldn't create the parallel version." });
+    fail(createError?.message || "Couldn't create the parallel version.");
+    return;
+  }
+
+  try {
+    const { data: newSections, error: sectionsError } = await supabase
+      .from("assessment_sections")
+      .insert(
+        sectionList.map((s, i) => ({
+          assessment_id: created.id,
+          title: s.title,
+          sequence: s.sequence ?? i + 1,
+          competency_id: s.competency_id,
+          target_score: s.target_score,
+        }))
+      )
+      .select("id");
+    if (sectionsError || !newSections) throw new Error(sectionsError?.message || "Couldn't copy the sections.");
+    const rows = sectionList.flatMap((s, i) =>
+      ((s.questions || []) as unknown as SrcQuestion[]).map((q) => {
+        const t = rewritten[q.id];
+        const options =
+          q.question_type === "mcq" && q.options
+            ? // Text and rationale change; key, score, correct and failure type stay.
+              q.options.map((o, oi) => ({ ...o, text: t?.options[oi] ?? o.text, ...(t?.rationales[oi] ? { rationale: t.rationales[oi] } : {}) }))
+            : null;
+        return {
+          section_id: newSections[i].id,
+          question_type: q.question_type,
+          prompt: t?.prompt ?? q.prompt,
+          options,
+          competency_id: q.competency_id,
+          weight: q.weight,
+          sequence: q.sequence,
+          response_format: q.response_format,
+        };
+      })
+    );
+    const { error: questionsError } = await insertQuestionRows(supabase, withFormatColumn(rows));
+    if (questionsError) throw new Error(questionsError.message);
+  } catch (e) {
+    await supabase.from("assessments").delete().eq("id", created.id);
+    const message = e instanceof Error ? e.message : "Couldn't copy the questions.";
+    await finishGenerationRun(supabase, runId, { error: message });
+    fail(message);
+    return;
+  }
+
+  const { data: srcProctoring } = await supabase.from("proctoring_settings").select("*").eq("assessment_id", src!.id).maybeSingle();
+  if (srcProctoring) {
+    const rest: Record<string, unknown> = { ...(srcProctoring as Record<string, unknown>) };
+    delete rest.id;
+    delete rest.assessment_id;
+    await supabase.from("proctoring_settings").upsert({ ...rest, assessment_id: created.id }, { onConflict: "assessment_id" });
+  }
+
+  await syncSuggestedTime(supabase, created.id as string);
+  await finishGenerationRun(supabase, runId, { assessmentId: created.id, usage: { ...sumUsage(usages), changed, unchanged: total - changed } });
+  revalidatePath("/staff/builder");
+  const kept = total - changed;
+  redirect(
+    `/staff/builder/${created.id}?added=` +
+      encodeURIComponent(
+        `Parallel version created: ${changed} of ${total} questions rewritten${kept > 0 ? `, ${kept} kept as they were (rewrite them by hand or regenerate)` : ""}. Review every question and run the expert key check before publishing.`
+      )
+  );
 }

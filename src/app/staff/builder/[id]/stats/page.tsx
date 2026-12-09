@@ -16,6 +16,7 @@ import {
   type StatsResponse,
 } from "@/lib/item-stats";
 import { RESPONSE_FORMAT_LABELS } from "@/lib/response-format";
+import { exposureState, retireAfterOf } from "@/lib/exposure";
 
 // Item statistics for one test (Batch 40). Staff only: the page checks the
 // role, and every read goes through the signed-in user's session, so the
@@ -86,14 +87,19 @@ export default async function ItemStatsPage({ params }: { params: Promise<{ id: 
   const { data: assessment } = await supabase.from("assessments").select("id, title, status").eq("id", id).maybeSingle();
   if (!assessment) notFound();
 
-  const [{ data: sections, error: sectionsError }, attemptsRead] = await Promise.all([
+  const [{ data: sections, error: sectionsError }, attemptsRead, { count: startedCount }, { data: qualitySettings }] = await Promise.all([
     supabase
       .from("assessment_sections")
       .select("id, title, sequence, questions(*)")
       .eq("assessment_id", id)
       .order("sequence"),
     loadAttempts(supabase, id),
+    supabase.from("candidate_assessments").select("id", { count: "exact", head: true }).eq("assessment_id", id).neq("status", "invited"),
+    supabase.from("app_settings").select("value").eq("key", "quality").maybeSingle(),
   ]);
+  const retireAfter = retireAfterOf(qualitySettings?.value);
+  const seenBy = startedCount ?? 0;
+  const exposure = exposureState(seenBy, retireAfter);
   const responsesRead = sectionsError || attemptsRead.failed ? null : await loadResponses(supabase, attemptsRead.rows.map((a) => a.id));
 
   if (!responsesRead || responsesRead.failed) {
@@ -137,6 +143,15 @@ export default async function ItemStatsPage({ params }: { params: Promise<{ id: 
         title="Item statistics"
         subtitle={`${assessment.title} · ${stats.attempts} finished attempt${stats.attempts === 1 ? "" : "s"} (each person's latest)`}
       />
+
+      <p className={`text-sm mb-4 ${exposure === "fresh" ? "text-muted" : "font-semibold text-foreground"}`}>
+        Seen by {seenBy} candidate{seenBy === 1 ? "" : "s"} (retirement limit {retireAfter}).
+        {exposure === "over"
+          ? " Over the limit: make a parallel version from the test page and archive this one."
+          : exposure === "near"
+            ? " Close to the limit: prepare a parallel version."
+            : ""}
+      </p>
 
       {!stats.enough ? (
         <Callout tone="info" title="Not enough answers yet" className="mb-6">
