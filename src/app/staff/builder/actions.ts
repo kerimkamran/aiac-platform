@@ -47,6 +47,7 @@ import {
 } from "@/lib/critic";
 import type { ChunkHook, GeneratedQuestion } from "@/lib/generation";
 import { loadKeyCheck } from "@/lib/key-check-server";
+import { loadActiveAgent } from "@/lib/expert-agent-server";
 import { disputedCount, isKeyDisputed, judgeEngineOrder, judgeSummary, mergeJudgeStats, runJudgePass, type JudgeEngine, type JudgeStats } from "@/lib/judges";
 
 export type AssessmentPurpose = "hiring" | "promotion" | "development";
@@ -907,6 +908,8 @@ export async function generateDraft(input: DraftInput): Promise<DraftResult> {
     // Judge panel (section 8): after the critic, so it judges the final text.
     const judges = await loadJudgeEngines(engine, contextItems.length > 0);
     const judgeRuns: JudgeStats[] = [];
+    // The Expert Agent's active version (house standard, gold examples).
+    const agent = await loadActiveAgent(supabase);
     const afterChunk: ChunkHook = async (chunk, ctx) => {
       const questions = chunk.sections.flatMap((s) => s.questions);
       const stats = await runCriticPass(questions, {
@@ -930,6 +933,7 @@ export async function generateDraft(input: DraftInput): Promise<DraftResult> {
       mix: input.mix,
       difficulty,
       answerFormat,
+      agent,
       position: { title },
       context: contextItems,
     }, afterChunk, { startedAt, reserveMs: POST_GENERATION_RESERVE_MS });
@@ -981,6 +985,7 @@ export async function generateDraft(input: DraftInput): Promise<DraftResult> {
         short: (result.report.shortCompetencies ?? []).map((c) => c.code),
         critic: criticLog(criticStats, criticFinal, critic.engine.config.label, critic.sameAsWriter),
         judges: judgeLog(mergeJudgeStats(judgeRuns), judgeFinal, judgeLabels),
+        agentVersion: agent?.version ?? null,
       },
     });
     revalidatePath("/staff/builder");
@@ -1455,7 +1460,9 @@ export async function regenerateOneQuestion(questionId: string, assessmentId: st
   let keyDisputed = false;
   try {
     const loadedEngine = engine as LoadedEngine;
+    const agent = await loadActiveAgent(supabase);
     const result = await regenerateQuestion(loadedEngine.config, loadedEngine.apiKey, competency, {
+      agent,
       language,
       level,
       // A replacement matches the draft's difficulty (null = the level's default).

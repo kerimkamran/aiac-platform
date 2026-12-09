@@ -37,6 +37,7 @@ const GROUPS: Group[] = [
     pages: [
       { label: "AI settings", href: "/admin/ai-governance" },
       { label: "AI engines", href: "/admin/ai-engines" },
+      { label: "Expert Agent", href: "/admin/expert-agent" },
       { label: "Data", href: "/admin/data-governance" },
       { label: "Security", href: "/admin/security" },
       { label: "API", href: "/admin/api-docs" },

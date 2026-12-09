@@ -6,6 +6,7 @@ import { DIFFICULTY_INFO, DIFFICULTY_RULES, resolveDifficulty, type Difficulty }
 import { FAILURE_TYPES, isFailureType, isValidOptionScore, MAX_OPTION_RATIONALE, type FailureType } from "@/lib/answer-key";
 import { formatKeyProblem, type ResponseFormat } from "@/lib/response-format";
 import type { CriticStats, QuestionQuality } from "@/lib/critic";
+import { agentPromptBlock, type GoldExample } from "@/lib/expert-agent";
 
 export { extractJson };
 
@@ -206,6 +207,9 @@ export type GenerationOptions = {
   // The draft action resolves it from the level (entry: best_worst, others:
   // rate_all) unless the reviewer chose one. Left out = "single".
   answerFormat?: ResponseFormat;
+  // The Expert Agent's active version (Batch 43): the Super Admin's house
+  // standard and gold examples. Left out = the built-in standard only.
+  agent?: { additions: string; gold: GoldExample[] } | null;
 };
 
 /** The difficulty a generation runs at: the chosen one, or the level's default. */
@@ -282,7 +286,7 @@ ${CASE_DESIGN_PLAYBOOK}
 ${DILEMMA_RULES}
 
 ${levelAndDifficultyBlock(options)}
-
+${agentPromptBlock(options.agent, options.level) ? `\n${agentPromptBlock(options.agent, options.level)}\n` : ""}
 ${purposeLine[options.purpose]}
 ${MIX_INSTRUCTION[options.mix]}
 ${formatRules(options.answerFormat) ? `\n${formatRules(options.answerFormat)}\n` : ""}${optionDraftingRules(optionDraftsFor(options)) ? `\n${optionDraftingRules(optionDraftsFor(options))}\n` : ""}
@@ -891,6 +895,7 @@ ${CASE_DESIGN_PLAYBOOK}
 ${DILEMMA_RULES}
 
 ${levelAndDifficultyBlock(options)}
+${agentPromptBlock(options.agent, options.level)}
 ${options.purpose === "development" ? "The assessment is for development feedback." : ""}
 
 Rules you must follow:

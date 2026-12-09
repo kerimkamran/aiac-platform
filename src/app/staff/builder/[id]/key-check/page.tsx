@@ -18,6 +18,8 @@ import {
   type KeyReview,
 } from "@/lib/key-check";
 import { submitKeyReview, withdrawKeyReview } from "./actions";
+import { addGoldExample } from "@/app/admin/expert-agent/actions";
+import { canManageEngines } from "@/lib/engine-rules";
 
 // Expert key check (Batch 42, quality standard section 9). Each staff expert
 // answers every multiple-choice item blind: the key, scores and rationales
@@ -176,6 +178,13 @@ export default async function KeyCheckPage({ params }: { params: Promise<{ id: s
                         <li key={ci}>“{c.comment}”</li>
                       ))}
                     </ul>
+                  )}
+                  {verdict.status === "accepted" && canManageEngines(profile.role, profile.status) && (
+                    <form action={addGoldExample.bind(null, id, q.id)}>
+                      <SubmitButton variant="secondary" size="sm" pendingLabel="Adding…">
+                        Add as a gold example for the Expert Agent
+                      </SubmitButton>
+                    </form>
                   )}
                   {mine && (
                     <form action={withdrawKeyReview.bind(null, id, q.id)}>
