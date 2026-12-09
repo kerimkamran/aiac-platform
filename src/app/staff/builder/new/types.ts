@@ -2,7 +2,8 @@ import type { LevelKey } from "@/lib/levels";
 import type { EngineKey } from "@/lib/ai-engine";
 
 export type CatalogEngine = { key: EngineKey; displayName: string; enabled: boolean; configured: boolean; allowContext: boolean };
-export type CatalogCompetency = { id: string; code: string; name: string; category: string; description: string | null };
+// priority: 1 high (strategic), 2 normal, 3 low (Batch 48).
+export type CatalogCompetency = { id: string; code: string; name: string; category: string; description: string | null; priority?: number };
 
 // The job title is free text (positions were removed in plan v2). It is saved
 // on the assessment as vacancy_title, and the batch context is sent with it.

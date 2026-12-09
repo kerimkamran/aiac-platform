@@ -35,7 +35,9 @@ export function ContextCard({
   oneOffs,
   setOneOffs,
   contextEngine,
+  general = false,
 }: {
+  general?: boolean;
   ctx: RoleContext;
   setCtx: (next: RoleContext | ((c: RoleContext) => RoleContext)) => void;
   instructions: string;
@@ -140,6 +142,7 @@ export function ContextCard({
       </div>
 
       <div className="space-y-4">
+        {!general && (
         <div className="space-y-2">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <label htmlFor="job-description" className="text-xs font-semibold text-muted">
@@ -160,6 +163,7 @@ export function ContextCard({
           />
           <p className="text-xs text-muted">{ctx.jobDescription.length.toLocaleString()} / {JD_MAX_CHARS.toLocaleString()} characters</p>
         </div>
+        )}
 
         <div className="space-y-2">
           <label htmlFor="role-notes" className="text-xs font-semibold text-muted block">

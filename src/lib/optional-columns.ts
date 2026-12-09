@@ -8,7 +8,7 @@ export type DbError = { code?: string; message?: string } | null | undefined;
 
 // The optional columns per table.
 export const OPTIONAL_COLUMNS = {
-  assessments: ["difficulty", "time_limit_manual", "follow_ups"],
+  assessments: ["difficulty", "time_limit_manual", "follow_ups", "test_type"],
   questions: ["response_format", "quality"],
 } as const;
 

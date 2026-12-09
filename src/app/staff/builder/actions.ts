@@ -6,7 +6,7 @@ import { logAudit, requireRole, requireStaff } from "@/lib/authz";
 import { redirect } from "next/navigation";
 import { revalidatePath } from "next/cache";
 import { assertCanGenerate, AiPolicyError, loadAiPolicy, type AiPolicy } from "@/lib/ai-policy";
-import { callEngine, type EngineKey, type EngineUsage } from "@/lib/ai-engine";
+import { callEngine, extractJson, type EngineKey, type EngineUsage } from "@/lib/ai-engine";
 import { isEngineKey } from "@/lib/engine-rules";
 import { loadEngineConfig, type LoadedEngine } from "@/lib/engine-config";
 import {
@@ -54,6 +54,7 @@ import type { ChunkHook, GeneratedQuestion } from "@/lib/generation";
 import { loadKeyCheck } from "@/lib/key-check-server";
 import { flatPrompt } from "@/lib/case-files";
 import { loadActiveAgent } from "@/lib/expert-agent-server";
+import { isTestType, parseSuggestions, rankByPriority, suggestSystem, suggestUser, type Suggestion, type TestType } from "@/lib/competency-admin";
 import { disputedCount, isKeyDisputed, judgeEngineOrder, judgeSummary, mergeJudgeStats, runJudgePass, type JudgeEngine, type JudgeStats } from "@/lib/judges";
 
 export type AssessmentPurpose = "hiring" | "promotion" | "development";
@@ -126,6 +127,22 @@ async function insertAssessmentRow(supabase: Db, values: Record<string, unknown>
 async function insertQuestionRows(supabase: Db, rows: Record<string, unknown>[]) {
   return writeWithOptionalColumns(rows, OPTIONAL_COLUMNS.questions, (v) => supabase.from("questions").insert(v));
 }
+
+// The company strategy (Batch 48, org_strategy). Empty before migration 0041.
+async function loadStrategy(supabase: Db): Promise<string> {
+  try {
+    const { data } = await supabase.from("org_strategy").select("strategy").eq("id", 1).maybeSingle();
+    return typeof data?.strategy === "string" ? data.strategy : "";
+  } catch {
+    return "";
+  }
+}
+
+const GENERAL_TITLE: Record<GenerationLanguage, string> = {
+  en: "General competency test",
+  az: "Ümumi kompetensiya testi",
+  ru: "Общий тест компетенций",
+};
 
 // Shared cases of a test (Batch 46), by id. Empty before migration 0039.
 async function loadCases(supabase: Db, assessmentId: string): Promise<Map<string, { title: string; body: string }>> {
@@ -620,7 +637,7 @@ async function updateQuestionRow(
 // to re-fetch the same rows) and attaches their behavioral indicators.
 async function loadCompetenciesForPrompt(
   supabase: Awaited<ReturnType<typeof createClient>>,
-  comps: { id: string; code: string; name: string; category: string; description: string | null }[]
+  comps: { id: string; code: string; name: string; category: string; description: string | null; priority?: number | null }[]
 ): Promise<import("@/lib/generation").CompetencyForPrompt[]> {
   const competencyIds = comps.map((c) => c.id);
   const { data: indicators } = await supabase
@@ -633,6 +650,7 @@ async function loadCompetenciesForPrompt(
     name: c.name,
     category: c.category,
     description: c.description,
+    priority: c.priority ?? null,
     indicators: (indicators || [])
       .filter((i) => i.competency_id === c.id)
       .map((i) => ({ level: i.level, indicator_text: i.indicator_text })),
@@ -651,9 +669,10 @@ async function insertGeneratedAssessment(
     generated: import("@/lib/generation").GeneratedAssessment;
     purpose: AssessmentPurpose;
     language: GenerationLanguage;
-    vacancyTitle: string;
+    vacancyTitle: string | null;
     level: LevelKey;
     difficulty: Difficulty;
+    testType?: TestType;
   }
 ) {
   const { data: org } = await supabase.from("organizations").select("id").limit(1).single();
@@ -688,6 +707,8 @@ async function insertGeneratedAssessment(
       difficulty: params.difficulty,
       // Follow-up questions on open answers (Batch 47): on by default at Ultimate.
       follow_ups: params.difficulty === "ultimate",
+      // Batch 48: position or general test.
+      test_type: params.testType ?? "position",
     });
 
   if (error || !assessment) throw new Error(error?.message || "Failed to create the generated assessment.");
@@ -774,7 +795,12 @@ export type DraftInput = {
   // Unique per draft and attempt, e.g. "<batch>:<level>:<attempt>".
   idempotencyKey: string;
   // Job title / vacancy (plan v2: positions were removed; this is free text).
+  // Empty for a general test.
   vacancyTitle: string;
+  // Batch 48: "position" (default) or "general" (competencies only).
+  testType?: TestType;
+  // Batch 48: steer the cases by the company strategy (default on).
+  useStrategy?: boolean;
   level: LevelKey;
   purpose: AssessmentPurpose;
   language: GenerationLanguage;
@@ -805,6 +831,85 @@ export type DraftResult =
 // One draft per call. The client calls this once per level
 // combination, at most two at a time, so each draft shows its own progress and
 // can be retried without redoing the others.
+// "Choose and rank for me" (Batch 48): the AI picks and ranks competencies
+// from the catalogue for this test, steered by the company strategy and the
+// HR team's priorities. Without an AI engine it ranks by priority instead.
+export type SuggestResult =
+  | { ok: true; ids: string[]; reasons: Record<string, string>; source: "ai" | "priority"; strategyUsed: boolean; note?: string }
+  | { ok: false; error: string };
+
+export async function suggestCompetencies(input: {
+  testType: TestType;
+  jobTitle: string;
+  level: string;
+  purpose: string;
+  max?: number;
+  useStrategy?: boolean;
+}): Promise<SuggestResult> {
+  const supabase = await createClient();
+  const {
+    data: { user },
+  } = await supabase.auth.getUser();
+  if (!user) return { ok: false, error: "Sign in again." };
+  const { data: profile } = await supabase.from("profiles").select("role, status").eq("id", user.id).maybeSingle();
+  if (!profile || profile.status !== "active" || !STAFF_ROLE_LIST.includes(profile.role)) return { ok: false, error: "Not authorized." };
+  if (!isLevelKey(input.level)) return { ok: false, error: "Choose a level first." };
+  const testType: TestType = isTestType(input.testType) ? input.testType : "position";
+  const jobTitle = testType === "general" ? "" : String(input.jobTitle ?? "").trim().slice(0, 120);
+  if (testType === "position" && jobTitle.length < 2) return { ok: false, error: "Type the job title first." };
+  const max = Math.max(3, Math.min(MAX_COMPETENCIES, Math.round(Number(input.max) || 6)));
+  const leadership = includesLeadership(input.level);
+
+  const { data: rows } = await supabase.from("competencies").select("*");
+  const catalogue = ((rows || []) as { id: string; code: string; name: string; category: string; description: string | null; priority?: number | null; sort_order?: number | null; active?: boolean | null }[])
+    .filter((c) => c.active !== false)
+    .filter((c) => leadership || c.category !== "Leadership");
+  if (catalogue.length === 0) return { ok: false, error: "There are no competencies to choose from. An admin can add them in Settings, Competencies." };
+
+  const strategy = input.useStrategy === false ? "" : await loadStrategy(supabase);
+  const fallback = (note?: string): SuggestResult => ({
+    ok: true,
+    ids: rankByPriority(catalogue, { max, leadership }).map((c) => c.id),
+    reasons: {},
+    source: "priority",
+    strategyUsed: false,
+    ...(note ? { note } : {}),
+  });
+
+  let policy: AiPolicy;
+  try {
+    policy = await assertCanGenerate(supabase, profile.role, 1);
+  } catch {
+    return fallback("The AI isn't available, so these follow the priorities set in Settings.");
+  }
+  try {
+    const loaded = await loadEngine(supabase, policy.defaultEngine);
+    const { text } = await callEngine(
+      loaded.config,
+      loaded.apiKey,
+      suggestSystem(),
+      suggestUser({
+        strategy,
+        testType,
+        jobTitle,
+        levelLabel: levelLabelFor(input.level, "en"),
+        purpose: input.purpose === "development" ? "development feedback" : "selection (hiring or promotion)",
+        max,
+        catalogue: catalogue.map((c) => ({ code: c.code, name: c.name, category: c.category, priority: c.priority ?? 2, description: c.description })),
+      }),
+      { maxTokens: 2000, timeoutMs: 45_000 }
+    );
+    const picks: Suggestion[] = parseSuggestions(extractJson(text), catalogue.map((c) => c.code), max);
+    if (picks.length === 0) return fallback("The AI's answer couldn't be read, so these follow the priorities set in Settings.");
+    const byCode = new Map(catalogue.map((c) => [c.code, c]));
+    const ids = picks.map((p) => byCode.get(p.code)!.id);
+    const reasons = Object.fromEntries(picks.map((p) => [byCode.get(p.code)!.id, p.reason]));
+    return { ok: true, ids, reasons, source: "ai", strategyUsed: strategy.trim().length > 0 };
+  } catch {
+    return fallback("The AI didn't answer, so these follow the priorities set in Settings.");
+  }
+}
+
 export async function generateDraft(input: DraftInput): Promise<DraftResult> {
   // Generation and the critic count their time from here, so the checks and
   // reads before them are inside the page's limit too.
@@ -819,8 +924,9 @@ export async function generateDraft(input: DraftInput): Promise<DraftResult> {
     return { ok: false, error: "Not authorized.", emptyDraftAllowed: false };
   }
 
-  const title = input.vacancyTitle.trim();
-  if (title.length < 2) return { ok: false, error: "Type the job title first.", emptyDraftAllowed: false };
+  const testType: TestType = isTestType(input.testType) ? input.testType : "position";
+  const title = testType === "general" ? "" : input.vacancyTitle.trim();
+  if (testType === "position" && title.length < 2) return { ok: false, error: "Type the job title first.", emptyDraftAllowed: false };
   if (!isLevelKey(input.level)) return { ok: false, error: "Choose a level.", emptyDraftAllowed: false };
   if (input.competencyIds.length === 0) return { ok: false, error: "Choose at least one competency.", emptyDraftAllowed: false };
   if (new Set(input.competencyIds).size > MAX_COMPETENCIES) {
@@ -863,7 +969,7 @@ export async function generateDraft(input: DraftInput): Promise<DraftResult> {
   const answerFormat = resolveFormat(input.answerFormat, input.level);
   const levelLabel = levelLabelFor(input.level, input.language);
   const customTitle = (input.customTitle ?? "").trim().slice(0, 120);
-  const draftTitle = customTitle || `${title} — ${levelLabel}`;
+  const draftTitle = customTitle || `${testType === "general" ? GENERAL_TITLE[input.language] : title} — ${levelLabel}`;
 
   if (input.emptyDraft) {
     try {
@@ -877,9 +983,10 @@ export async function generateDraft(input: DraftInput): Promise<DraftResult> {
           status: "draft",
           purpose: input.purpose,
           content_language: input.language,
-          vacancy_title: title,
+          vacancy_title: title || null,
           target_level: input.level,
           difficulty,
+          test_type: testType,
         });
       if (error || !created) throw new Error(error?.message || "Couldn't create the draft.");
       revalidatePath("/staff/builder");
@@ -938,9 +1045,14 @@ export async function generateDraft(input: DraftInput): Promise<DraftResult> {
   try {
     const [engine, { data: comps }] = await Promise.all([
       loadEngine(supabase, engineKey),
-      supabase.from("competencies").select("id, code, name, category, description").in("id", input.competencyIds),
+      // * so the read works before and after 0041 adds priority.
+      supabase.from("competencies").select("*").in("id", input.competencyIds),
     ]);
-    const levelComps = (comps || []).filter((c) => includesLeadership(input.level) || c.category !== "Leadership");
+    // The reviewer's (or the AI's) ranking is kept: sections follow it.
+    const rank = (id: string) => input.competencyIds.indexOf(id);
+    const levelComps = ((comps || []) as { id: string; code: string; name: string; category: string; description: string | null; priority?: number | null }[])
+      .filter((c) => includesLeadership(input.level) || c.category !== "Leadership")
+      .sort((a, b) => rank(a.id) - rank(b.id));
     if (levelComps.length === 0) {
       throw new Error("None of the chosen competencies apply at this level. Choose at least one Core or Functional competency.");
     }
@@ -964,6 +1076,7 @@ export async function generateDraft(input: DraftInput): Promise<DraftResult> {
     const judgeRuns: JudgeStats[] = [];
     // The Expert Agent's active version (house standard, gold examples).
     const agent = await loadActiveAgent(supabase);
+    const strategy = input.useStrategy === false ? "" : await loadStrategy(supabase);
     const afterChunk: ChunkHook = async (chunk, ctx) => {
       const questions = chunk.sections.flatMap((s) => s.questions);
       const stats = await runCriticPass(questions, {
@@ -988,7 +1101,9 @@ export async function generateDraft(input: DraftInput): Promise<DraftResult> {
       difficulty,
       answerFormat,
       agent,
-      position: { title },
+      testType,
+      strategy,
+      ...(testType === "position" ? { position: { title } } : {}),
       context: contextItems,
     }, afterChunk, { startedAt, reserveMs: POST_GENERATION_RESERVE_MS });
     const criticStats = mergeCriticStats(result.critic ?? []);
@@ -1024,9 +1139,10 @@ export async function generateDraft(input: DraftInput): Promise<DraftResult> {
       generated: result.assessment,
       purpose: input.purpose,
       language: input.language,
-      vacancyTitle: title,
+      vacancyTitle: title || null,
       level: input.level,
       difficulty,
+      testType,
     });
     await finishGenerationRun(supabase, runId, {
       assessmentId: newId,
@@ -1040,6 +1156,8 @@ export async function generateDraft(input: DraftInput): Promise<DraftResult> {
         critic: criticLog(criticStats, criticFinal, critic.engine.config.label, critic.sameAsWriter),
         judges: judgeLog(mergeJudgeStats(judgeRuns), judgeFinal, judgeLabels),
         agentVersion: agent?.version ?? null,
+        testType,
+        strategyUsed: strategy.trim().length > 0,
       },
     });
     revalidatePath("/staff/builder");
@@ -1309,6 +1427,7 @@ export async function duplicateAssessment(assessmentId: string) {
       target_level: source.target_level,
       difficulty: isDifficulty(source.difficulty) ? source.difficulty : null,
       vacancy_title: source.vacancy_title,
+      ...(isTestType(source.test_type) ? { test_type: source.test_type } : {}),
       generated_by: source.generated_by,
       generated_at: source.generated_at,
     });
@@ -1531,11 +1650,12 @@ export async function regenerateOneQuestion(questionId: string, assessmentId: st
   const language: GenerationLanguage = assessment.content_language === "az" || assessment.content_language === "ru" ? assessment.content_language : "en";
 
   const positionTitle = assessment.vacancy_title || assessment.title;
+  const regenTestType: TestType = isTestType((assessment as { test_type?: unknown }).test_type) ? ((assessment as { test_type: TestType }).test_type) : "position";
   const context: ContextItem[] = [];
 
   const [engine, { data: compRows }] = await Promise.all([
     loadEngine(supabase, engineKey).catch((e: Error) => fail(e.message)),
-    supabase.from("competencies").select("id, code, name, category, description").eq("id", question.competency_id!),
+    supabase.from("competencies").select("*").eq("id", question.competency_id!),
   ]);
   const compRow = (compRows || [])[0];
   if (!compRow) fail("The competency for this question couldn't be found.");
@@ -1555,8 +1675,11 @@ export async function regenerateOneQuestion(questionId: string, assessmentId: st
   try {
     const loadedEngine = engine as LoadedEngine;
     const agent = await loadActiveAgent(supabase);
+    const strategy = await loadStrategy(supabase);
     const result = await regenerateQuestion(loadedEngine.config, loadedEngine.apiKey, competency, {
       agent,
+      strategy,
+      testType: regenTestType,
       language,
       level,
       // A replacement matches the draft's difficulty (null = the level's default).
@@ -1564,7 +1687,7 @@ export async function regenerateOneQuestion(questionId: string, assessmentId: st
       purpose: normalizePurposeKey(assessment.purpose),
       questionTotal: 1,
       mix: "balanced",
-      position: { title: positionTitle },
+      ...(regenTestType === "position" ? { position: { title: positionTitle } } : {}),
       context,
     }, {
       type: question!.question_type === "mcq" ? "mcq" : "text",
@@ -1752,6 +1875,7 @@ export async function createTranslatedVersion(assessmentId: string, formData: Fo
       generated_at: new Date().toISOString(),
       content_language: language,
       vacancy_title: src!.vacancy_title,
+      ...(isTestType((src as { test_type?: unknown }).test_type) ? { test_type: (src as { test_type: string }).test_type } : {}),
       target_level: src!.target_level,
       difficulty: isDifficulty(src!.difficulty) ? src!.difficulty : null,
     });
@@ -1942,6 +2066,7 @@ export async function createParallelVersion(assessmentId: string) {
     generated_at: new Date().toISOString(),
     content_language: src!.content_language,
     vacancy_title: src!.vacancy_title,
+    ...(isTestType((src as { test_type?: unknown }).test_type) ? { test_type: (src as { test_type: string }).test_type } : {}),
     target_level: src!.target_level,
     difficulty: isDifficulty(src!.difficulty) ? src!.difficulty : null,
   });

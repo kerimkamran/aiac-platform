@@ -62,7 +62,10 @@ export function MeasureCard({
   draftCount,
   jobFamilies,
   familyLinks,
+  reasons = {},
 }: {
+  // Why the AI chose a competency ("Choose and rank for me"), by id.
+  reasons?: Record<string, string>;
   competencies: CatalogCompetency[];
   competencyIds: string[];
   setCompetencyIds: (next: string[]) => void;
@@ -139,7 +142,15 @@ export function MeasureCard({
         />
         <span>
           <span className="font-medium text-foreground">{c.name}</span>
-          {c.description && <span className="block text-xs text-muted line-clamp-2">{c.description}</span>}
+          {c.priority === 1 && (
+            <span className="ml-1.5 align-middle text-xs font-bold rounded-full px-1.5 py-0.5 bg-accent-soft text-accent-dark">High</span>
+          )}
+          {on && competencyIds.length > 1 && <span className="ml-1.5 text-xs text-muted">#{competencyIds.indexOf(c.id) + 1}</span>}
+          {reasons[c.id] ? (
+            <span className="block text-xs text-accent-dark">{reasons[c.id]}</span>
+          ) : (
+            c.description && <span className="block text-xs text-muted line-clamp-2">{c.description}</span>
+          )}
         </span>
       </label>
     );
