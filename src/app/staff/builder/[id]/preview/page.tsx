@@ -7,6 +7,7 @@ import { PublishChecklist } from "../PublishChecklist";
 import { publishAssessment } from "../../actions";
 import { publishChecks, type CheckQuestion } from "@/lib/publish-checks";
 import { flaggedCount } from "@/lib/critic";
+import { disputedCount } from "@/lib/judges";
 import { RATING_VALUES, responseFormatOf } from "@/lib/response-format";
 import { en } from "@/i18n/en";
 
@@ -145,7 +146,7 @@ export default async function AssessmentPreviewPage({ params }: { params: Promis
             <p className="text-sm font-bold text-foreground">Ready to publish?</p>
             <p className="text-xs text-muted mt-0.5">Check the same list the builder uses before candidates can see this.</p>
           </div>
-          <PublishChecklist title={assessment.title} checks={checks} aiDraft={!!assessment.generated_by} flagged={flagged} action={publishAssessment.bind(null, id)} />
+          <PublishChecklist title={assessment.title} checks={checks} aiDraft={!!assessment.generated_by} flagged={flagged} disputed={disputedCount((sections || []).flatMap((s) => (s.questions || []) as { quality?: unknown }[]))} action={publishAssessment.bind(null, id)} />
         </Card>
       )}
     </div>

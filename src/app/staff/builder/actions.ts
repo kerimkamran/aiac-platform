@@ -46,6 +46,7 @@ import {
   type EngineChoiceRow,
 } from "@/lib/critic";
 import type { ChunkHook, GeneratedQuestion } from "@/lib/generation";
+import { disputedCount, isKeyDisputed, judgeEngineOrder, judgeSummary, mergeJudgeStats, runJudgePass, type JudgeEngine, type JudgeStats } from "@/lib/judges";
 
 export type AssessmentPurpose = "hiring" | "promotion" | "development";
 
@@ -250,14 +251,19 @@ export async function publishAssessment(assessmentId: string, formData?: FormDat
   const allQuestions = (sections || []).flatMap((s) => ((s.questions as { quality?: unknown }[]) || []));
   const flagged = flaggedCount(allQuestions);
   const edited = editedCount(allQuestions);
-  if (flagged + edited > 0 && !acceptedFlagged) {
+  // Judge panel (section 8): a disputed key is confirmed with the same tick.
+  const disputed = disputedCount(allQuestions);
+  if (flagged + edited + disputed > 0 && !acceptedFlagged) {
     const parts = [
+      ...(disputed > 0 ? [`${disputed} question${disputed === 1 ? " is" : "s are"} marked "Judges disagree"`] : []),
       ...(flagged > 0 ? [`${flagged} question${flagged === 1 ? " is" : "s are"} still marked "AI guessed this"`] : []),
       ...(edited > 0 ? [`${edited} question${edited === 1 ? " was" : "s were"} edited after the AI guessed ${edited === 1 ? "it" : "them"} and not checked again`] : []),
     ];
     redirect(
       `/staff/builder/${assessmentId}?error=` +
-        encodeURIComponent(`${parts.join("; ")}. Tick the box to confirm you checked ${flagged + edited === 1 ? "it" : "them"}, or fix ${flagged + edited === 1 ? "it" : "them"} first.`)
+        encodeURIComponent(
+          `${parts.join("; ")}. Tick the box to confirm you checked ${flagged + edited + disputed === 1 ? "it" : "them"}, or fix ${flagged + edited + disputed === 1 ? "it" : "them"} first.`
+        )
     );
   }
 
@@ -265,13 +271,13 @@ export async function publishAssessment(assessmentId: string, formData?: FormDat
   if (error) {
     redirect(`/staff/builder/${assessmentId}?error=` + encodeURIComponent(error.message));
   }
-  if (flagged + edited > 0) {
+  if (flagged + edited + disputed > 0) {
     await logAudit({
       module: "assessments",
       action: "published_with_guessable_questions",
       targetType: "assessment",
       targetId: assessmentId,
-      details: { flagged, editedNotRechecked: edited },
+      details: { flagged, editedNotRechecked: edited, judgesDisagree: disputed },
     });
   }
   revalidatePath(`/staff/builder/${assessmentId}`);
@@ -451,6 +457,64 @@ async function loadCriticEngine(writer: LoadedEngine, contextSent: boolean): Pro
 
 // The critic's answer is a few short lines per item.
 const CRITIC_MAX_TOKENS = 8000;
+
+// The judge panel (quality standard section 8): up to three engines, other
+// providers first and the writer last, each loaded with its own key. Same
+// context rule as the critic.
+async function loadJudgeEngines(writer: LoadedEngine, contextSent: boolean): Promise<JudgeEngine[]> {
+  const admin = createAdminClient();
+  const asJudge = (e: LoadedEngine): JudgeEngine => ({ label: e.config.label, call: engineCall(e, CRITIC_MAX_TOKENS) });
+  if (!admin) return [asJudge(writer)];
+  try {
+    const { data, error } = await admin.from("generation_engines").select("key, provider, enabled, removed_at, allow_context");
+    if (error) throw error;
+    const order = judgeEngineOrder(writer.config, (data || []) as EngineChoiceRow[], { contextSent });
+    const out: JudgeEngine[] = [];
+    for (const key of order) {
+      if (out.length >= 3) break;
+      if (key === writer.config.key) {
+        out.push(asJudge(writer));
+        continue;
+      }
+      const loaded = await loadEngineConfig(admin, key);
+      if (loaded) out.push(asJudge(loaded));
+    }
+    return out;
+  } catch {
+    return [asJudge(writer)];
+  }
+}
+
+// What the run log keeps about the judge panel: counts and notes only.
+function judgeLog(stats: JudgeStats, final: ReturnType<typeof judgeSummary>, labels: string[]) {
+  const add = (k: "inputTokens" | "outputTokens") => stats.usages.reduce((n, u) => n + (u[k] ?? 0), 0);
+  return {
+    engines: labels,
+    calls: stats.calls,
+    ...final,
+    notes: stats.notes.slice(0, 5),
+    inputTokens: add("inputTokens"),
+    outputTokens: add("outputTokens"),
+  };
+}
+
+// Staff warnings after the judge panel.
+function judgeWarnings(final: ReturnType<typeof judgeSummary>, labels: string[]): string[] {
+  const out: string[] = [];
+  if (labels.length < 2) {
+    out.push("The judge panel needs at least two AI engines switched on. Ask the Super Admin to add engines from other providers in AI engines.");
+    return out;
+  }
+  if (final.disagree > 0) {
+    out.push(
+      `The judge panel (${labels.join(", ")}) mostly chose a different best answer than the key on ${final.disagree} question${final.disagree === 1 ? "" : "s"}. ${final.disagree === 1 ? "It is" : "They are"} marked "Judges disagree". Check the key or regenerate before publishing.`
+    );
+  }
+  if (final.split > 0) {
+    out.push(`On ${final.split} question${final.split === 1 ? "" : "s"} one judge chose a different best answer. Worth a second look.`);
+  }
+  return out;
+}
 
 function engineCall(engine: LoadedEngine, maxTokens?: number): CriticCall {
   return (system, user, timeoutMs) => callEngine(engine.config, engine.apiKey, system, user, { timeoutMs, ...(maxTokens ? { maxTokens } : {}) });
@@ -824,17 +888,23 @@ export async function generateDraft(input: DraftInput): Promise<DraftResult> {
     // engine where possible tries to find the key without seeing it; guessed
     // items get one batched rewrite by the writer if the time allows.
     const critic = await loadCriticEngine(engine, contextItems.length > 0);
-    const afterChunk: ChunkHook = (chunk, ctx) =>
-      runCriticPass(
-        chunk.sections.flatMap((s) => s.questions),
-        {
-          critic: engineCall(critic.engine, CRITIC_MAX_TOKENS),
-          criticLabel: critic.engine.config.label,
-          rewrite: engineCall(engine),
-          elapsedMs: ctx.elapsedMs,
-          reserveMs: ctx.reserveMs,
-        }
+    // Judge panel (section 8): after the critic, so it judges the final text.
+    const judges = await loadJudgeEngines(engine, contextItems.length > 0);
+    const judgeRuns: JudgeStats[] = [];
+    const afterChunk: ChunkHook = async (chunk, ctx) => {
+      const questions = chunk.sections.flatMap((s) => s.questions);
+      const stats = await runCriticPass(questions, {
+        critic: engineCall(critic.engine, CRITIC_MAX_TOKENS),
+        criticLabel: critic.engine.config.label,
+        rewrite: engineCall(engine),
+        elapsedMs: ctx.elapsedMs,
+        reserveMs: ctx.reserveMs,
+      });
+      judgeRuns.push(
+        await runJudgePass(questions, { judges, level: input.level, elapsedMs: ctx.elapsedMs, reserveMs: ctx.reserveMs })
       );
+      return stats;
+    };
     const result = await generateAssessmentContent(engine.config, engine.apiKey, competencies, {
       language: input.language,
       level: input.level,
@@ -866,6 +936,9 @@ export async function generateDraft(input: DraftInput): Promise<DraftResult> {
       warnings.push(`No multiple-choice question came back for: ${noMcq.map(nameOf).join(", ")}. Consider adding one to each.`);
     }
     warnings.push(...criticWarnings(criticFinal, criticStats.notes, critic.engine.config.label, critic.sameAsWriter, contextItems.length > 0));
+    const judgeLabels = judges.map((j) => j.label);
+    const judgeFinal = judgeSummary(result.assessment.sections.flatMap((s) => s.questions));
+    warnings.push(...judgeWarnings(judgeFinal, judgeLabels));
 
     const newId = await insertGeneratedAssessment(supabase, {
       title: draftTitle,
@@ -891,6 +964,7 @@ export async function generateDraft(input: DraftInput): Promise<DraftResult> {
         answerFormat,
         short: (result.report.shortCompetencies ?? []).map((c) => c.code),
         critic: criticLog(criticStats, criticFinal, critic.engine.config.label, critic.sameAsWriter),
+        judges: judgeLog(mergeJudgeStats(judgeRuns), judgeFinal, judgeLabels),
       },
     });
     revalidatePath("/staff/builder");
@@ -1285,7 +1359,7 @@ export async function updateQuestion(questionId: string, assessmentId: string, f
     { prompt, options: (options || []).map((o) => o.text) }
   );
   const storedQuality = (question as { quality?: unknown }).quality;
-  const nextQuality = storedQuality ? qualityAfterEdit(storedQuality, changed) : null;
+  const nextQuality = storedQuality ? qualityAfterEdit(storedQuality, changed, options ?? undefined) : null;
 
   const { error } = await updateQuestionRow(
     supabase,
@@ -1362,6 +1436,7 @@ export async function regenerateOneQuestion(questionId: string, assessmentId: st
   });
 
   let guessedCue: string | null = null;
+  let keyDisputed = false;
   try {
     const loadedEngine = engine as LoadedEngine;
     const result = await regenerateQuestion(loadedEngine.config, loadedEngine.apiKey, competency, {
@@ -1397,6 +1472,14 @@ export async function regenerateOneQuestion(questionId: string, assessmentId: st
         pageMs: BUILDER_PAGE_MAX_DURATION_MS,
       });
       criticUsage = criticLog(stats, criticSummary([replaced]), critic.engine.config.label, critic.sameAsWriter);
+      const judges = await loadJudgeEngines(loadedEngine, context.length > 0);
+      const judgeStats = await runJudgePass([replaced], {
+        judges,
+        level,
+        elapsedMs: () => Date.now() - startedAt,
+        pageMs: BUILDER_PAGE_MAX_DURATION_MS,
+      });
+      criticUsage = { ...criticUsage, judges: judgeLog(judgeStats, judgeSummary([replaced]), judges.map((j) => j.label)) };
     }
 
     const newOptions =
@@ -1413,7 +1496,8 @@ export async function regenerateOneQuestion(questionId: string, assessmentId: st
     if (error) throw new Error(error.message);
 
     await finishGenerationRun(supabase, runId, { assessmentId, usage: { ...result.usage, ...(criticUsage ? { critic: criticUsage } : {}) } });
-    if (replaced.quality?.critic.status === "guessed") guessedCue = replaced.quality.critic.cue ?? "no cue named";
+    if (replaced.quality?.critic?.status === "guessed") guessedCue = replaced.quality.critic.cue ?? "no cue named";
+    keyDisputed = isKeyDisputed(replaced.quality);
   } catch (e) {
     const message = e instanceof Error ? e.message : "The question couldn't be regenerated.";
     await finishGenerationRun(supabase, runId, { error: message });
@@ -1422,6 +1506,12 @@ export async function regenerateOneQuestion(questionId: string, assessmentId: st
 
   await syncSuggestedTime(supabase, assessmentId);
   revalidatePath(back);
+  if (keyDisputed) {
+    redirect(
+      `${back}?added=` +
+        encodeURIComponent('Question replaced. Most AI judges chose a different best answer than the key, so it is marked "Judges disagree". Check the key before publishing.')
+    );
+  }
   if (guessedCue !== null) {
     redirect(
       `${back}?added=` +

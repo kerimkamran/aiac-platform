@@ -37,6 +37,8 @@ import { newQuestionFormat, RESPONSE_FORMAT_LABELS, responseFormatOf } from "@/l
 import type { KeyOption } from "@/lib/answer-key";
 import { criticResultOf, editedCount, flaggedCount } from "@/lib/critic";
 import { CriticBadge } from "./CriticBadge";
+import { JudgeBadge } from "./JudgeBadge";
+import { disputedCount, judgeResultOf } from "@/lib/judges";
 import { suggestedTimeMinutes, timedQuestionFromRow } from "@/lib/time-estimate";
 
 const TOAST_SPECS: ToastSpec[] = [
@@ -159,6 +161,7 @@ export default async function BuilderDetailPage({
       .map((q) => q.response_format),
   });
   const flagged = flaggedCount((sections || []).flatMap((s) => (s.questions || []) as { quality?: unknown }[]));
+  const disputed = disputedCount((sections || []).flatMap((s) => (s.questions || []) as { quality?: unknown }[]));
   const editedAfterFlag = editedCount((sections || []).flatMap((s) => (s.questions || []) as { quality?: unknown }[]));
   // Batch 40: the suggested time from the current questions. A draft whose
   // limit nobody set by hand already follows it; otherwise it is shown next
@@ -204,6 +207,7 @@ export default async function BuilderDetailPage({
             aiDraft={!!assessment.generated_by}
             flagged={flagged}
             edited={editedAfterFlag}
+            disputed={disputed}
             action={publishAssessment.bind(null, id)}
           />
         )}
@@ -512,6 +516,7 @@ export default async function BuilderDetailPage({
                         </div>
                       </div>
                       <CriticBadge result={criticResultOf(q.quality)} />
+                      <JudgeBadge result={judgeResultOf(q.quality)} options={q.options ?? []} />
                       {q.options && q.options.length > 0 && (
                         <AnswerKeyList options={q.options} format={q.question_type === "mcq" ? responseFormatOf(q.response_format) : "single"} />
                       )}

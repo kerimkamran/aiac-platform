@@ -26,6 +26,7 @@
 // get_runner_questions() never returns the column.
 
 import { ENGINE_TIMEOUT_MS, extractJson, type EngineUsage } from "@/lib/ai-engine";
+import { judgesAfterEdit, type JudgeResult } from "@/lib/judges";
 import { FULL_CREDIT, optionScore } from "@/lib/answer-key";
 import { keyRating, responseFormatOf, type ResponseFormat } from "@/lib/response-format";
 import {
@@ -64,7 +65,8 @@ export type CriticResult = {
   checked_at: string;
 };
 
-export type QuestionQuality = { critic: CriticResult };
+// The judge panel's result sits beside the critic's (src/lib/judges.ts).
+export type QuestionQuality = { critic?: CriticResult; judges?: JudgeResult };
 
 export const MAX_CUE_LENGTH = 160;
 
@@ -129,11 +131,16 @@ export function questionTextChanged(
  * publish screen, where the reviewer still confirms it). Anything else is
  * returned unchanged. Null when there is nothing stored.
  */
-export function qualityAfterEdit(raw: unknown, changed: boolean): QuestionQuality | null {
+export function qualityAfterEdit(
+  raw: unknown,
+  changed: boolean,
+  options?: { correct?: unknown; score?: unknown }[]
+): QuestionQuality | null {
   const r = criticResultOf(raw);
-  if (!r) return null;
-  if (!changed || r.status !== "guessed") return { critic: r };
-  return { critic: { ...r, status: "edited", note: "Edited by staff after the AI critic guessed it." } };
+  const judges = judgesAfterEdit(raw, changed, options);
+  if (!r && !judges) return null;
+  const critic = !r || !changed || r.status !== "guessed" ? r : { ...r, status: "edited" as const, note: "Edited by staff after the AI critic guessed it." };
+  return { ...(critic ? { critic } : {}), ...(judges ? { judges } : {}) };
 }
 
 // ---------------------------------------------------------------------------

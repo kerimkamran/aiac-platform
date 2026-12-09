@@ -6,6 +6,7 @@
 import { answerKeyProblem } from "@/lib/answer-key";
 import { formatKeyProblem, responseFormatOf } from "@/lib/response-format";
 import { criticResultOf, flaggedCount } from "@/lib/critic";
+import { disputedCount, judgeResultOf } from "@/lib/judges";
 
 export type PublishCheck = { label: string; ok: boolean; blocking: boolean };
 
@@ -60,6 +61,8 @@ export function publishChecks(input: { sections: CheckSection[] }): PublishCheck
   // asks the reviewer to confirm when any remain.
   const flagged = flaggedCount(questions);
   const criticRan = questions.some((q) => criticResultOf(q.quality) !== null);
+  const disputed = disputedCount(questions);
+  const judgesRan = questions.some((q) => judgeResultOf(q.quality) !== null);
 
   return [
     {
@@ -98,6 +101,18 @@ export function publishChecks(input: { sections: CheckSection[] }): PublishCheck
                 ? 'No question is marked "AI guessed this"'
                 : `${flagged} question${flagged === 1 ? " is" : "s are"} still marked "AI guessed this": the AI critic found the intended answer without the answer key`,
             ok: flagged === 0,
+            blocking: false,
+          },
+        ]
+      : []),
+    ...(judgesRan
+      ? [
+          {
+            label:
+              disputed === 0
+                ? "The AI judge panel agrees with the key on every question it judged"
+                : `${disputed} question${disputed === 1 ? " is" : "s are"} marked "Judges disagree": most AI judges chose a different best answer than the key`,
+            ok: disputed === 0,
             blocking: false,
           },
         ]
