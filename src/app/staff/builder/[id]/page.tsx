@@ -6,9 +6,12 @@ import {
   addQuestion,
   publishAssessment,
   updateProctoringSettings,
+  updateFollowUps,
   deleteAssessment,
   updateAssessmentMeta,
   updateSectionTarget,
+  updateSectionTimeLimit,
+  updateCaseFile,
   deleteSection,
   deleteQuestion,
   moveSection,
@@ -16,6 +19,7 @@ import {
   updateQuestion,
   regenerateOneQuestion,
   createTranslatedVersion,
+  createParallelVersion,
   duplicateAssessment,
   setAssessmentArchived,
   requestPublishReview,
@@ -37,6 +41,11 @@ import { newQuestionFormat, RESPONSE_FORMAT_LABELS, responseFormatOf } from "@/l
 import type { KeyOption } from "@/lib/answer-key";
 import { criticResultOf, editedCount, flaggedCount } from "@/lib/critic";
 import { CriticBadge } from "./CriticBadge";
+import { JudgeBadge } from "./JudgeBadge";
+import { CaseFileBlock, type CaseFileRow } from "./CaseFileBlock";
+import { loadKeyCheck } from "@/lib/key-check-server";
+import { exposureCount, exposureState, retireAfterOf } from "@/lib/exposure";
+import { disputedCount, judgeResultOf } from "@/lib/judges";
 import { suggestedTimeMinutes, timedQuestionFromRow } from "@/lib/time-estimate";
 
 const TOAST_SPECS: ToastSpec[] = [
@@ -109,7 +118,8 @@ export default async function BuilderDetailPage({
   const [{ data: sections }, { data: competencies }, { data: invitees }, { data: proctoring }] = await Promise.all([
     supabase
       .from("assessment_sections")
-      .select("id, title, sequence, competency_id, target_score, competencies(name, category), questions(*)")
+      // * so the read works before and after 0038 adds time_limit_minutes.
+      .select("*, competencies(name, category), questions(*)")
       .eq("assessment_id", id)
       .order("sequence"),
     supabase.from("competencies").select("id, name, category").order("category").order("name"),
@@ -121,6 +131,24 @@ export default async function BuilderDetailPage({
   ]);
 
   const compList = (competencies || []) as { id: string; name: string; category: string }[];
+  // Shared cases (Batch 46). Empty before migration 0039.
+  const { data: caseRows } = await supabase.from("case_files").select("id, title, body").eq("assessment_id", id);
+  const caseById = new Map(((caseRows || []) as CaseFileRow[]).map((c) => [c.id, c]));
+  const caseStage = new Map<string, number>();
+  const caseSeen = new Map<string, number>();
+  for (const s of sections || []) {
+    for (const q of ((s.questions || []) as { id: string; sequence: number | null; case_file_id?: string | null }[]).slice().sort((a, b) => (a.sequence ?? 0) - (b.sequence ?? 0))) {
+      if (!q.case_file_id) continue;
+      const n = (caseSeen.get(q.case_file_id) ?? 0) + 1;
+      caseSeen.set(q.case_file_id, n);
+      caseStage.set(q.id, n);
+    }
+  }
+  // Batch 44: how many candidates have seen these items, against the limit.
+  const { data: qualitySettings } = await supabase.from("app_settings").select("value").eq("key", "quality").maybeSingle();
+  const retireAfter = retireAfterOf(qualitySettings?.value);
+  const seenBy = exposureCount((invitees || []) as { status: string }[]);
+  const exposure = exposureState(seenBy, retireAfter);
 
   // The brief card: where this draft came from and what context the engine
   // was given. Counts and labels only; the context text is never shown here.
@@ -148,6 +176,7 @@ export default async function BuilderDetailPage({
       competency_id: s.competency_id,
       questions: (s.questions || []) as unknown as CheckQuestion[],
     })),
+    keyCheck: (await loadKeyCheck(supabase, id, (sections || []).flatMap((s) => (s.questions || []) as unknown as Parameters<typeof loadKeyCheck>[2]))) ?? undefined,
   });
   // A hand-added question starts in the draft's own answer format (Batch 38).
   const addFormat = newQuestionFormat({
@@ -159,6 +188,7 @@ export default async function BuilderDetailPage({
       .map((q) => q.response_format),
   });
   const flagged = flaggedCount((sections || []).flatMap((s) => (s.questions || []) as { quality?: unknown }[]));
+  const disputed = disputedCount((sections || []).flatMap((s) => (s.questions || []) as { quality?: unknown }[]));
   const editedAfterFlag = editedCount((sections || []).flatMap((s) => (s.questions || []) as { quality?: unknown }[]));
   // Batch 40: the suggested time from the current questions. A draft whose
   // limit nobody set by hand already follows it; otherwise it is shown next
@@ -204,6 +234,7 @@ export default async function BuilderDetailPage({
             aiDraft={!!assessment.generated_by}
             flagged={flagged}
             edited={editedAfterFlag}
+            disputed={disputed}
             action={publishAssessment.bind(null, id)}
           />
         )}
@@ -212,6 +243,13 @@ export default async function BuilderDetailPage({
             <SubmitButton pendingLabel="Restoring…">Restore this test</SubmitButton>
           </form>
         )}
+        <Link
+          href={`/staff/builder/${id}/key-check`}
+          className="inline-flex items-center gap-2 border border-line text-sm font-semibold px-4 py-2.5 rounded-xl text-foreground hover:border-accent hover:text-accent-dark transition-colors"
+        >
+          <Icon name="check" className="w-4 h-4" />
+          Expert key check
+        </Link>
         {assessment.status !== "draft" && (
           <Link
             href={`/staff/builder/${id}/stats`}
@@ -302,6 +340,19 @@ export default async function BuilderDetailPage({
         </p>
       )}
 
+      {exposure !== "fresh" && (
+        <div className={`rounded-xl px-4 py-3 mb-6 text-sm ${exposure === "over" ? "bg-critical-soft" : "bg-warning-soft"}`}>
+          <p className="font-semibold text-foreground">
+            {seenBy} candidates have seen these questions (limit {retireAfter}).
+          </p>
+          <p className="text-foreground mt-0.5">
+            {exposure === "over"
+              ? "Questions leak once many people have seen them. Make a parallel version, run its expert key check, then archive this test."
+              : "This test is close to its limit. Prepare a parallel version now so it is ready in time."}
+          </p>
+        </div>
+      )}
+
       <Card className="p-5 mb-6 flex flex-wrap items-center gap-3">
         <p className="text-sm font-bold text-foreground mr-auto">Reuse</p>
         <form action={duplicateAssessment.bind(null, id)}>
@@ -315,6 +366,15 @@ export default async function BuilderDetailPage({
             </SubmitButton>
           </form>
         ))}
+        <form action={createParallelVersion.bind(null, id)}>
+          <SubmitButton variant="secondary" disabled={questionCount === 0} pendingLabel="Rewriting… about a minute">
+            Make a parallel version
+          </SubmitButton>
+        </form>
+        <p className="basis-full text-xs text-muted">
+          A parallel version keeps every competency, decision and answer key but changes the setting, names and figures, so it can replace a test many
+          candidates have seen.
+        </p>
         <p className="basis-full text-xs text-muted">
           A translation keeps the same questions, options and answer key (scores and failure types), so candidates for the same vacancy get comparable tests. It is a new draft and needs its own review.
         </p>
@@ -447,6 +507,25 @@ export default async function BuilderDetailPage({
                       />
                       <button className="text-xs font-semibold text-accent-dark hover:underline">Set</button>
                     </form>
+                    <form action={updateSectionTimeLimit.bind(null, section.id, id)} className="flex items-center gap-1.5">
+                      <label className="text-xs font-semibold text-muted" htmlFor={`minutes-${section.id}`}>
+                        Section time
+                      </label>
+                      <input
+                        id={`minutes-${section.id}`}
+                        name="section_minutes"
+                        type="number"
+                        min={1}
+                        max={240}
+                        disabled={locked}
+                        defaultValue={(section as { time_limit_minutes?: number | null }).time_limit_minutes ?? ""}
+                        placeholder="—"
+                        title="Minutes from when the candidate first opens this section. Blank: no section limit."
+                        className="w-14 bg-surface border border-line-control rounded-lg px-2 py-1 text-xs text-center focus:outline-none focus:ring-2 focus:ring-accent disabled:opacity-50"
+                      />
+                      <span className="text-xs text-muted">min</span>
+                      {!locked && <button className="text-xs font-semibold text-accent-dark hover:underline">Set</button>}
+                    </form>
                     <form action={deleteSection.bind(null, section.id, id)}>
                       <ConfirmSubmitButton
                         confirmMessage={`Delete section "${section.title}" and all its questions?`}
@@ -463,6 +542,20 @@ export default async function BuilderDetailPage({
                 <div className="space-y-3 mb-4">
                   {questions.map((q, qi) => (
                     <div key={q.id} className="border border-line rounded-xl px-4 py-3">
+                      {(() => {
+                        const cf = (q as { case_file_id?: string | null }).case_file_id;
+                        const c = cf ? caseById.get(cf) : undefined;
+                        return c ? (
+                          <CaseFileBlock
+                            caseFile={c}
+                            update={(q as { case_update?: string | null }).case_update}
+                            stage={caseStage.get(q.id) ?? 1}
+                            first={caseStage.get(q.id) === 1}
+                            editAction={updateCaseFile.bind(null, c.id, id)}
+                            locked={locked}
+                          />
+                        ) : null;
+                      })()}
                       <div className="flex items-start justify-between gap-3">
                         <p className="text-sm text-foreground">
                           <span className="text-muted font-semibold mr-1.5">{qi + 1}.</span>
@@ -512,6 +605,7 @@ export default async function BuilderDetailPage({
                         </div>
                       </div>
                       <CriticBadge result={criticResultOf(q.quality)} />
+                      <JudgeBadge result={judgeResultOf(q.quality)} options={q.options ?? []} />
                       {q.options && q.options.length > 0 && (
                         <AnswerKeyList options={q.options} format={q.question_type === "mcq" ? responseFormatOf(q.response_format) : "single"} />
                       )}
@@ -706,6 +800,28 @@ export default async function BuilderDetailPage({
           <button className={buttonClass({ size: "md" })}>
             Save
           </button>
+        </form>
+      </Card>
+
+      <Card className="p-6 mb-6">
+        <p className="text-sm font-bold text-foreground mb-1">Follow-up questions</p>
+        <p className="text-xs text-muted mb-4">
+          When on, an open answer of 30 words or more gets one follow-up question built on what the candidate wrote (a trade-off they skipped, a
+          risk, what they would do if an assumption failed). The first answer is then locked, and both answers are scored together. On by
+          default at Ultimate difficulty.
+        </p>
+        <form action={updateFollowUps.bind(null, id)} className="flex flex-wrap items-center gap-4">
+          <label className="inline-flex items-center gap-2.5 text-sm font-medium cursor-pointer">
+            <input
+              type="checkbox"
+              name="follow_ups"
+              defaultChecked={(assessment as { follow_ups?: boolean }).follow_ups === true}
+              disabled={locked}
+              className="w-4 h-4 accent-[color:var(--brand)]"
+            />
+            Ask follow-up questions on open answers
+          </label>
+          {!locked && <button className={buttonClass({ size: "md", variant: "secondary" })}>Save</button>}
         </form>
       </Card>
     </div>

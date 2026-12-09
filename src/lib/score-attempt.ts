@@ -8,6 +8,7 @@ import { scoredWithLabel } from "@/lib/engine-rules";
 import { formatRationale, gradeResponse, responseFormatOf } from "@/lib/response-format";
 import { isUnreadByAi } from "@/lib/scoring";
 import { insertScoredResponse } from "@/lib/response-insert";
+import { followUpKey, scoredPair } from "@/lib/follow-up";
 
 /**
  * Scores one submitted attempt. It runs on the server with the service-role
@@ -123,6 +124,24 @@ export async function scoreAttempt(
   const scores = new Map<string, number>(stored);
   const toScore = questions.filter((q) => !stored.has(q.id));
 
+  // Follow-up questions (Batch 47): each is scored with the open answer it
+  // was built on, and its answer is saved for the reviewer. Empty before 0040.
+  const followUps = new Map<string, { prompt: string; answer: string }>();
+  try {
+    const { data: fuRows } = await db.from("follow_ups").select("question_id, prompt").eq("candidate_assessment_id", caId);
+    for (const r of (fuRows || []) as { question_id: string; prompt: string }[]) {
+      const answer = String(input.answers[followUpKey(r.question_id)] ?? "");
+      followUps.set(r.question_id, { prompt: r.prompt, answer });
+      await db
+        .from("follow_ups")
+        .update({ answer: answer.slice(0, 20_000), answered_at: new Date().toISOString() })
+        .eq("candidate_assessment_id", caId)
+        .eq("question_id", r.question_id);
+    }
+  } catch {
+    // No follow-ups: open answers are scored on their own.
+  }
+
   await mapLimit(toScore, TEXT_SCORE_CONCURRENCY, async (q) => {
     const answer = String(input.answers[q.id] ?? "");
 
@@ -155,8 +174,9 @@ export async function scoreAttempt(
       indicators: [],
       targetLevel,
     };
+    const pair = scoredPair(q.prompt, answer, followUps.get(q.id));
     const run = (useEngine: ScoringEngine | null, key: string | null): Promise<ScoreResult> =>
-      scoreTextResponse({ questionPrompt: q.prompt, responseText: answer, competency, engine: useEngine, apiKey: key });
+      scoreTextResponse({ questionPrompt: pair.prompt, responseText: pair.answer, competency, engine: useEngine, apiKey: key });
     let scored: ScoreResult;
     const first = await withTimeout(run(engine, apiKey), TEXT_SCORE_TIMEOUT_MS);
     if (first === "timeout") {
@@ -176,7 +196,8 @@ export async function scoreAttempt(
     const { error } = await insertScoredResponse(db, {
       candidate_assessment_id: caId,
       question_id: q.id,
-      response_text: answer,
+      // With a follow-up, the reviewer sees both answers.
+      response_text: pair.answer,
       score: scored.score,
       ai_rationale: scored.rationale,
       needs_review: scored.needsReview,

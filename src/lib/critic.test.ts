@@ -185,7 +185,7 @@ describe("time budget", () => {
     const stats = await runCriticPass(qs, d);
     expect(d.critic).not.toHaveBeenCalled();
     expect(stats).toMatchObject({ unchecked: 2, checked: 0, calls: 0, notes: [NOTE_NO_TIME] });
-    expect(qs.every((q) => q.quality?.critic.status === "unchecked")).toBe(true);
+    expect(qs.every((q) => q.quality?.critic?.status === "unchecked")).toBe(true);
     expect(qs).toHaveLength(2);
   });
 
@@ -216,7 +216,7 @@ describe("critic pass", () => {
     const stats = await runCriticPass(qs, deps({ critic }));
     expect(qs).toHaveLength(3);
     expect(qs[0].quality?.critic).toMatchObject({ status: "guessed", cue: "Longest option.", engine: "Gemini" });
-    expect(qs[2].quality?.critic.status).toBe("passed");
+    expect(qs[2].quality?.critic?.status).toBe("passed");
     expect(open.quality).toBeUndefined();
     expect(stats).toMatchObject({ checked: 2, guessed: 1, flagged: 1, calls: 1 });
   });
@@ -278,7 +278,7 @@ describe("critic pass", () => {
     const qs = [item("a")];
     const stats = await runCriticPass(qs, deps({ critic }));
     expect(stats).toMatchObject({ unchecked: 1, notes: [NOTE_CRITIC_FAILED] });
-    expect(qs[0].quality?.critic.status).toBe("unchecked");
+    expect(qs[0].quality?.critic?.status).toBe("unchecked");
   });
 
   it("does nothing for open questions only", async () => {
@@ -319,7 +319,7 @@ describe("generation keeps going when the critic hook fails", () => {
     );
     expect(result.critic).toHaveLength(1);
     const mcq = result.assessment.sections[0].questions.find((q) => q.type === "mcq")!;
-    expect(mcq.quality?.critic.status).toBeDefined();
+    expect(mcq.quality?.critic?.status).toBeDefined();
   });
 });
 
@@ -362,8 +362,8 @@ describe("stored quality", () => {
     expect(flaggedCount([{ quality: guessed }, { quality: null }, {}])).toBe(1);
   });
   it("an edit to a guessed item marks it edited; no change keeps it", () => {
-    expect(qualityAfterEdit(guessed, true)?.critic.status).toBe("edited");
-    expect(qualityAfterEdit(guessed, false)?.critic.status).toBe("guessed");
+    expect(qualityAfterEdit(guessed, true)?.critic?.status).toBe("edited");
+    expect(qualityAfterEdit(guessed, false)?.critic?.status).toBe("guessed");
     expect(qualityAfterEdit(null, true)).toBeNull();
   });
   it("whitespace-only changes are not edits", () => {

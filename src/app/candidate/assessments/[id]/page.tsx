@@ -1,8 +1,9 @@
 import { createClient } from "@/lib/supabase/server";
 import Link from "next/link";
 import { redirect } from "next/navigation";
-import { logIntegrityEvent, saveDraft, startAssessment, submitAssessment } from "./actions";
+import { logIntegrityEvent, requestFollowUp, saveDraft, startAssessment, startSection, submitAssessment } from "./actions";
 import { AssessmentRunner, type RunnerSection } from "./runner";
+import { timersFromRows } from "@/lib/section-timer";
 import { responseFormatOf } from "@/lib/response-format";
 import { ProctoredAssessmentRunner } from "./proctoring-gate";
 import { Icon } from "@/components/ui/Icon";
@@ -154,8 +155,10 @@ export default async function TakeAssessmentPage({ params }: { params: Promise<{
   // client-reachable table read), and this RPC's options are already
   // stripped of `correct` regardless of caller. See
   // supabase/migrations/0012_secure_mcq_scoring.sql.
-  const [{ data: runnerRows }, { data: proctoring }] = await Promise.all([
+  const [{ data: runnerRows }, { data: proctoring }, { data: caseRows }] = await Promise.all([
     supabase.rpc("get_runner_questions", { p_candidate_assessment_id: id }),
+    // Shared cases (Batch 46, 0039). A missing function means no cases.
+    supabase.rpc("get_runner_cases", { p_candidate_assessment_id: id }),
     supabase.from("proctoring_settings").select("camera_enabled, storage_backend").eq("assessment_id", ca.assessment_id).maybeSingle(),
   ]);
 
@@ -171,6 +174,12 @@ export default async function TakeAssessmentPage({ params }: { params: Promise<{
   };
 
   const rows = (runnerRows || []) as unknown as RunnerRow[];
+  const caseByQuestion = new Map(
+    ((caseRows || []) as { question_id: string; case_file_id: string; case_title: string | null; case_body: string; case_update: string | null }[]).map((c) => [
+      c.question_id,
+      { caseFile: { id: c.case_file_id, title: c.case_title ?? "", body: c.case_body }, caseUpdate: c.case_update },
+    ])
+  );
   const sectionOrder: string[] = [];
   const sectionMap = new Map<string, RunnerSection>();
   for (const r of rows) {
@@ -184,6 +193,7 @@ export default async function TakeAssessmentPage({ params }: { params: Promise<{
       prompt: r.prompt,
       options: r.options || [],
       format: responseFormatOf(r.response_format),
+      ...(caseByQuestion.get(r.question_id) ?? {}),
     });
   }
   const runnerSections: RunnerSection[] = sectionOrder.map((sid) => sectionMap.get(sid)!);
@@ -204,6 +214,20 @@ export default async function TakeAssessmentPage({ params }: { params: Promise<{
   const serverDraft = ((draftRow as { draft_answers?: Record<string, string> | null } | null)?.draft_answers ?? null) as Record<string, string> | null;
   const serverNow = nowMs();
 
+  // Section timers (Batch 45, 0038). Tolerant of the function not existing yet.
+  const { data: timerRows } = await supabase.rpc("get_runner_section_timers", { p_candidate_assessment_id: id });
+  const sectionTimers = timersFromRows((timerRows || []) as { section_id: string; time_limit_minutes: number | null; started_at: string | null }[]);
+  const startSectionWithId = startSection.bind(null, id);
+
+  // Follow-up questions (Batch 47, 0040). Off when the column or table is missing.
+  const [{ data: testRow }, { data: fuRows }] = await Promise.all([
+    supabase.from("assessments").select("*").eq("id", ca.assessment_id).maybeSingle(),
+    supabase.from("follow_ups").select("question_id, prompt").eq("candidate_assessment_id", id),
+  ]);
+  const followUpsEnabled = (testRow as { follow_ups?: unknown } | null)?.follow_ups === true;
+  const followUps = Object.fromEntries(((fuRows || []) as { question_id: string; prompt: string }[]).map((r) => [r.question_id, r.prompt]));
+  const requestFollowUpWithId = requestFollowUp.bind(null, id);
+
   const deadlineMs = examDeadlineMs(startedAt, meta?.time_limit_minutes, extraMinutes);
 
   const totalQuestions = runnerSections.reduce((n, s) => n + s.questions.length, 0);
@@ -220,6 +244,11 @@ export default async function TakeAssessmentPage({ params }: { params: Promise<{
         submitAction={submitWithId}
         saveDraftAction={saveDraftWithId}
         logIntegrityAction={logIntegrityWithId}
+        sectionTimers={sectionTimers}
+        startSectionAction={startSectionWithId}
+        followUpsEnabled={followUpsEnabled}
+        followUps={followUps}
+        requestFollowUpAction={requestFollowUpWithId}
         serverNowMs={serverNow}
         serverDraft={serverDraft}
         watermarkLabel={user.email || "confidential"}
@@ -242,6 +271,11 @@ export default async function TakeAssessmentPage({ params }: { params: Promise<{
       submitAction={submitWithId}
       saveDraftAction={saveDraftWithId}
         logIntegrityAction={logIntegrityWithId}
+        sectionTimers={sectionTimers}
+        startSectionAction={startSectionWithId}
+        followUpsEnabled={followUpsEnabled}
+        followUps={followUps}
+        requestFollowUpAction={requestFollowUpWithId}
       serverNowMs={serverNow}
       serverDraft={serverDraft}
       watermarkLabel={user.email || "confidential"}

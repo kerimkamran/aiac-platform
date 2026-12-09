@@ -26,6 +26,7 @@
 // get_runner_questions() never returns the column.
 
 import { ENGINE_TIMEOUT_MS, extractJson, type EngineUsage } from "@/lib/ai-engine";
+import { judgesAfterEdit, type JudgeResult } from "@/lib/judges";
 import { FULL_CREDIT, optionScore } from "@/lib/answer-key";
 import { keyRating, responseFormatOf, type ResponseFormat } from "@/lib/response-format";
 import {
@@ -64,7 +65,8 @@ export type CriticResult = {
   checked_at: string;
 };
 
-export type QuestionQuality = { critic: CriticResult };
+// The judge panel's result sits beside the critic's (src/lib/judges.ts).
+export type QuestionQuality = { critic?: CriticResult; judges?: JudgeResult };
 
 export const MAX_CUE_LENGTH = 160;
 
@@ -129,11 +131,16 @@ export function questionTextChanged(
  * publish screen, where the reviewer still confirms it). Anything else is
  * returned unchanged. Null when there is nothing stored.
  */
-export function qualityAfterEdit(raw: unknown, changed: boolean): QuestionQuality | null {
+export function qualityAfterEdit(
+  raw: unknown,
+  changed: boolean,
+  options?: { correct?: unknown; score?: unknown }[]
+): QuestionQuality | null {
   const r = criticResultOf(raw);
-  if (!r) return null;
-  if (!changed || r.status !== "guessed") return { critic: r };
-  return { critic: { ...r, status: "edited", note: "Edited by staff after the AI critic guessed it." } };
+  const judges = judgesAfterEdit(raw, changed, options);
+  if (!r && !judges) return null;
+  const critic = !r || !changed || r.status !== "guessed" ? r : { ...r, status: "edited" as const, note: "Edited by staff after the AI critic guessed it." };
+  return { ...(critic ? { critic } : {}), ...(judges ? { judges } : {}) };
 }
 
 // ---------------------------------------------------------------------------
@@ -147,11 +154,12 @@ export type CriticItem = { id: string; format: ResponseFormat; prompt: string; o
  * one by one, so the key (correct flag, score, failure type, rationale,
  * derived ratings) can never travel with it.
  */
-export function criticItem(id: string, q: { prompt: string; options?: { text: string }[] | null; format?: unknown }): CriticItem {
+export function criticItem(id: string, q: { prompt: string; options?: { text: string }[] | null; format?: unknown; caseContext?: string }): CriticItem {
   return {
     id,
     format: responseFormatOf(q.format),
-    prompt: String(q.prompt),
+    // A question that follows a shared case is read with the case (Batch 46).
+    prompt: q.caseContext ? `${q.caseContext}\n\n${String(q.prompt)}` : String(q.prompt),
     options: (q.options || []).map((o) => String(o.text)),
   };
 }
@@ -287,7 +295,9 @@ export function rewriteTimeoutMs(elapsedMs: number, pageMs?: number, reserveMs =
 // Rewrite (writer engine; it already knows the key it wrote)
 // ---------------------------------------------------------------------------
 
-export type RewriteItem = { id: string; prompt: string; options: GeneratedOption[]; cue: string };
+// `case_read_first` (Batch 46): the shared case a linked question follows. The
+// rewrite may not change it and must not repeat it in the prompt.
+export type RewriteItem = { id: string; prompt: string; options: GeneratedOption[]; cue: string; caseContext?: string };
 
 export function rewriteSystem(format: ResponseFormat): string {
   return `You are a senior assessment-center designer. A smart outsider who never saw the answer key found the intended answer of each item below from surface cues alone. Rewrite each item so the cue no longer works, while keeping it a fair, expert-keyable dilemma.
@@ -308,6 +318,7 @@ export function buildRewritePrompt(items: RewriteItem[]): string {
   const payload = items.map((it) => ({
     id: it.id,
     cue_the_outsider_used: it.cue,
+    ...(it.caseContext ? { case_read_first_do_not_change_or_repeat: it.caseContext } : {}),
     prompt: it.prompt,
     options: it.options.map((o) => ({
       text: o.text,
@@ -481,7 +492,7 @@ export async function runCriticPass(questions: GeneratedQuestion[], deps: Critic
       stats.calls += 1;
       const { text, usage } = await deps.rewrite(
         rewriteSystem(format),
-        buildRewritePrompt(sameFormat.map((g) => ({ id: g.id, prompt: g.q.prompt, options: g.q.options ?? [], cue: g.cue }))),
+        buildRewritePrompt(sameFormat.map((g) => ({ id: g.id, prompt: g.q.prompt, options: g.q.options ?? [], cue: g.cue, caseContext: g.q.caseContext }))),
         rewriteTimeout
       );
       stats.usages.push(usage);
@@ -513,7 +524,7 @@ export async function runCriticPass(questions: GeneratedQuestion[], deps: Critic
     // validation); only the flag depends on the re-check.
     const second = await askCritic(
       deps,
-      candidates.map((c) => ({ id: c.id, q: { ...c.next, format: c.q.format } })),
+      candidates.map((c) => ({ id: c.id, q: { ...c.next, format: c.q.format, caseContext: c.q.caseContext } })),
       stats
     );
     for (const c of candidates) {

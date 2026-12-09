@@ -7,6 +7,9 @@ import { redirect } from "next/navigation";
 import { revalidatePath } from "next/cache";
 import { examDeadlineMs } from "@/lib/exam-time";
 import { CAMERA_PROBLEM_KINDS, isIntegrityKind, type IntegrityEvent, type IntegrityKind } from "@/lib/integrity";
+import { pickScoringEngine } from "@/lib/engine-config";
+import { callEngine, extractJson } from "@/lib/ai-engine";
+import { FOLLOW_UP_KEY_PREFIX, FOLLOW_UP_TIMEOUT_MS, MIN_FOLLOW_UP_WORDS, followUpSystem, followUpUser, parseFollowUp, wordCount } from "@/lib/follow-up";
 
 const SUBMIT_FAILED = "We couldn't submit. Your answers are still here. Try again.";
 
@@ -30,6 +33,89 @@ export async function saveDraft(candidateAssessmentId: string, answers: Record<s
     return !error;
   } catch {
     return false;
+  }
+}
+
+// One follow-up question on the candidate's own open answer (Batch 47).
+// Checks, with the server key after confirming the caller: the attempt is the
+// caller's and open, the test has follow-ups on, the question is an open
+// question of this test, and the answer is long enough. A second request for
+// the same question returns the first follow-up. Returns null when there is
+// none (switched off, too short, engine down): the exam goes on without it.
+export async function requestFollowUp(candidateAssessmentId: string, questionId: string, answer: string): Promise<string | null> {
+  try {
+    const supabase = await createClient();
+    const {
+      data: { user },
+    } = await supabase.auth.getUser();
+    const admin = createAdminClient();
+    if (!user || !admin) return null;
+    const text = String(answer ?? "").slice(0, 20_000);
+    if (wordCount(text) < MIN_FOLLOW_UP_WORDS) return null;
+
+    const { data: ca } = await admin
+      .from("candidate_assessments")
+      .select("id, candidate_id, status, assessment_id")
+      .eq("id", candidateAssessmentId)
+      .maybeSingle();
+    if (!ca || ca.candidate_id !== user.id || ca.status !== "in_progress") return null;
+
+    const { data: existing } = await admin
+      .from("follow_ups")
+      .select("prompt")
+      .eq("candidate_assessment_id", candidateAssessmentId)
+      .eq("question_id", questionId)
+      .maybeSingle();
+    if (existing?.prompt) return existing.prompt as string;
+
+    const [{ data: test }, { data: question }] = await Promise.all([
+      admin.from("assessments").select("*").eq("id", ca.assessment_id).maybeSingle(),
+      admin.from("questions").select("id, prompt, question_type, assessment_sections!inner(assessment_id)").eq("id", questionId).eq("assessment_sections.assessment_id", ca.assessment_id).maybeSingle(),
+    ]);
+    if (!test || (test as { follow_ups?: unknown }).follow_ups !== true) return null;
+    if (!question || question.question_type !== "text") return null;
+
+    const choice = await pickScoringEngine(admin, (test as { engine?: string | null }).engine);
+    if (!choice.loaded) return null;
+    const { text: reply } = await callEngine(
+      choice.loaded.config,
+      choice.loaded.apiKey,
+      followUpSystem((test as { content_language?: string | null }).content_language),
+      followUpUser(String(question.prompt ?? ""), text),
+      { timeoutMs: FOLLOW_UP_TIMEOUT_MS, maxTokens: 1000 }
+    );
+    const prompt = parseFollowUp(extractJson(reply));
+    if (!prompt) return null;
+    const { error } = await admin.from("follow_ups").insert({
+      candidate_assessment_id: candidateAssessmentId,
+      question_id: questionId,
+      prompt,
+      first_answer: text,
+      engine: choice.loaded.config.label,
+    });
+    if (error) {
+      // Another tab made one first: use that.
+      const { data: again } = await admin.from("follow_ups").select("prompt").eq("candidate_assessment_id", candidateAssessmentId).eq("question_id", questionId).maybeSingle();
+      return (again?.prompt as string | undefined) ?? null;
+    }
+    return prompt;
+  } catch {
+    return null;
+  }
+}
+
+// Records the first opening of a timed section (Batch 45) with the server's
+// clock and returns its start in ms, or null. Ownership and the open status
+// are checked in start_section (0038). Never throws.
+export async function startSection(candidateAssessmentId: string, sectionId: string): Promise<number | null> {
+  try {
+    const supabase = await createClient();
+    const { data, error } = await supabase.rpc("start_section", { p_candidate_assessment_id: candidateAssessmentId, p_section_id: sectionId });
+    if (error || typeof data !== "string") return null;
+    const at = Date.parse(data);
+    return Number.isFinite(at) ? at : null;
+  } catch {
+    return null;
   }
 }
 
@@ -151,6 +237,11 @@ export async function submitAssessment(
     if (key.startsWith("q_")) {
       const text = String(value ?? "");
       if (text !== "" || !(key.slice(2) in answers)) answers[key.slice(2)] = text;
+    }
+    // Answers to follow-up questions (Batch 47), kept under their own key.
+    if (key.startsWith(FOLLOW_UP_KEY_PREFIX)) {
+      const text = String(value ?? "");
+      if (text !== "" || !(key in answers)) answers[key] = text;
     }
   }
 

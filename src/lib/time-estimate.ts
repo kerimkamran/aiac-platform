@@ -103,3 +103,13 @@ export function manualAfterSave(previousLimit: number, newLimit: number, suggest
   if (previousLimit === newLimit) return previousManual;
   return newLimit !== suggestion;
 }
+
+// Follow-up questions (Batch 47): each open answer may get one follow-up,
+// which takes about three more minutes to read and answer.
+export const FOLLOW_UP_SECONDS = 3 * 60;
+
+export function withFollowUpTime(minutes: number, openQuestions: number): number {
+  if (openQuestions <= 0) return minutes;
+  const added = Math.ceil((openQuestions * FOLLOW_UP_SECONDS) / 60 / ROUND_TO_MINUTES) * ROUND_TO_MINUTES;
+  return Math.min(MAX_SUGGESTED_MINUTES, minutes + added);
+}

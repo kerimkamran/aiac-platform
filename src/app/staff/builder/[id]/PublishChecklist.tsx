@@ -13,6 +13,7 @@ export function PublishChecklist({
   aiDraft,
   flagged = 0,
   edited = 0,
+  disputed = 0,
   action,
 }: {
   title: string;
@@ -24,13 +25,16 @@ export function PublishChecklist({
   // Questions edited after the critic guessed them and not checked again.
   // Shown apart, but confirmed with the same tick.
   edited?: number;
+  // Questions where the judge panel mostly chose a different best answer than
+  // the key. Confirmed with the same tick.
+  disputed?: number;
   action: (formData: FormData) => Promise<void>;
 }) {
   const dialogRef = useRef<HTMLDialogElement>(null);
   const [reviewed, setReviewed] = useState(false);
   const [acceptedFlagged, setAcceptedFlagged] = useState(false);
   const blocked = checks.some((c) => c.blocking && !c.ok);
-  const canPublish = !blocked && (!aiDraft || reviewed) && (flagged + edited === 0 || acceptedFlagged);
+  const canPublish = !blocked && (!aiDraft || reviewed) && (flagged + edited + disputed === 0 || acceptedFlagged);
 
   return (
     <>
@@ -69,8 +73,17 @@ export function PublishChecklist({
             ))}
           </ul>
 
-          {flagged + edited > 0 && (
+          {flagged + edited + disputed > 0 && (
             <div className="rounded-xl bg-warning-soft px-4 py-3 space-y-2">
+              {disputed > 0 && (
+                <p className="text-sm text-foreground">
+                  <span className="font-semibold">
+                    {disputed} question{disputed === 1 ? " is" : "s are"} marked “Judges disagree”.
+                  </span>{" "}
+                  Most AI judges, answering as experts without the key, chose a different best answer. The key may be wrong or the case
+                  ambiguous.
+                </p>
+              )}
               {flagged > 0 && (
                 <p className="text-sm text-foreground">
                   <span className="font-semibold">
@@ -97,7 +110,8 @@ export function PublishChecklist({
                   onChange={(e) => setAcceptedFlagged(e.target.checked)}
                   className="mt-0.5 w-4 h-4 accent-[color:var(--brand)]"
                 />
-                I checked {flagged + edited === 1 ? "this question" : "these questions"} and accept {flagged + edited === 1 ? "it as it is" : "them as they are"}.
+                I checked {flagged + edited + disputed === 1 ? "this question" : "these questions"} and accept{" "}
+                {flagged + edited + disputed === 1 ? "it as it is" : "them as they are"}.
               </label>
             </div>
           )}

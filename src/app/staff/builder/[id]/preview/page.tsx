@@ -7,6 +7,9 @@ import { PublishChecklist } from "../PublishChecklist";
 import { publishAssessment } from "../../actions";
 import { publishChecks, type CheckQuestion } from "@/lib/publish-checks";
 import { flaggedCount } from "@/lib/critic";
+import { loadKeyCheck } from "@/lib/key-check-server";
+import { disputedCount } from "@/lib/judges";
+import { casesById, flatPrompt } from "@/lib/case-files";
 import { RATING_VALUES, responseFormatOf } from "@/lib/response-format";
 import { en } from "@/i18n/en";
 
@@ -38,7 +41,13 @@ export default async function AssessmentPreviewPage({ params }: { params: Promis
     options: { key: string; text: string }[] | null;
     sequence: number;
     response_format?: string | null;
+    case_file_id?: string | null;
+    case_update?: string | null;
   };
+  // Shared cases (Batch 46): shown in front of each linked question, as the
+  // candidate reads them.
+  const { data: caseRows } = await supabase.from("case_files").select("id, title, body").eq("assessment_id", id);
+  const cases = casesById(caseRows as never);
   // The candidate's own instructions for the newer formats (English preview).
   const exam = en.candidate.exam;
 
@@ -49,6 +58,7 @@ export default async function AssessmentPreviewPage({ params }: { params: Promis
       competency_id: s.competency_id,
       questions: (s.questions || []) as unknown as CheckQuestion[],
     })),
+    keyCheck: (await loadKeyCheck(supabase, id, (sections || []).flatMap((s) => (s.questions || []) as unknown as Parameters<typeof loadKeyCheck>[2]))) ?? undefined,
   });
 
   const flagged = flaggedCount((sections || []).flatMap((s) => (s.questions || []) as { quality?: unknown }[]));
@@ -89,9 +99,9 @@ export default async function AssessmentPreviewPage({ params }: { params: Promis
             <div className="space-y-6">
               {qs.map((q, qi) => (
                 <div key={q.id}>
-                  <p className="text-sm text-foreground mb-3">
+                  <p className="text-sm text-foreground mb-3 whitespace-pre-line">
                     <span className="text-muted font-semibold mr-1.5">{qi + 1}.</span>
-                    {q.prompt}
+                    {flatPrompt(q, cases)}
                   </p>
                   {q.question_type === "mcq" && q.options ? (
                     <div className="space-y-2">
@@ -145,7 +155,7 @@ export default async function AssessmentPreviewPage({ params }: { params: Promis
             <p className="text-sm font-bold text-foreground">Ready to publish?</p>
             <p className="text-xs text-muted mt-0.5">Check the same list the builder uses before candidates can see this.</p>
           </div>
-          <PublishChecklist title={assessment.title} checks={checks} aiDraft={!!assessment.generated_by} flagged={flagged} action={publishAssessment.bind(null, id)} />
+          <PublishChecklist title={assessment.title} checks={checks} aiDraft={!!assessment.generated_by} flagged={flagged} disputed={disputedCount((sections || []).flatMap((s) => (s.questions || []) as { quality?: unknown }[]))} action={publishAssessment.bind(null, id)} />
         </Card>
       )}
     </div>

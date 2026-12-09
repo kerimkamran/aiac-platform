@@ -14,13 +14,25 @@ import { BLUR_CONFIRM_MS, LeaveTracker } from "@/lib/integrity";
 import { useIntegrityLog, type LogIntegrityAction } from "./use-integrity-log";
 import { isMcqAnswerComplete, type ResponseFormat } from "@/lib/response-format";
 import { BestWorstOptions, RateAllOptions } from "./FormatOptions";
+import { isSectionLocked, nextOpenStep, sectionSecondsLeft, type SectionTimer } from "@/lib/section-timer";
+import { FOLLOW_UP_KEY_PREFIX, MIN_FOLLOW_UP_WORDS, followUpKey, wordCount } from "@/lib/follow-up";
 
 export type RunnerSection = {
   id: string;
   title: string;
   // format: the answer format of a multiple-choice question (Batch 38).
   // Missing = "single". The runner never sees the answer key.
-  questions: { id: string; type: string; prompt: string; options: { key: string; text: string }[]; format?: ResponseFormat }[];
+  // caseFile / caseUpdate (Batch 46): the shared case this question follows,
+  // and the new information its stage reveals.
+  questions: {
+    id: string;
+    type: string;
+    prompt: string;
+    options: { key: string; text: string }[];
+    format?: ResponseFormat;
+    caseFile?: { id: string; title: string; body: string };
+    caseUpdate?: string | null;
+  }[];
 };
 
 /** Whether a question counts as answered: a complete multiple-choice answer for its format, or any written text. */
@@ -29,7 +41,7 @@ function isStepAnswered(q: RunnerSection["questions"][number], value: string | u
   return (value || "").trim().length > 0;
 }
 
-type Step = { sectionTitle: string; sectionIndex: number; q: RunnerSection["questions"][number] };
+type Step = { sectionTitle: string; sectionIndex: number; sectionId: string; q: RunnerSection["questions"][number] };
 
 // Local draft: answers and flags are kept on this device until submit. The
 // server only sees them on submit (see actions.ts). The key includes the
@@ -144,7 +156,23 @@ export function AssessmentRunner({
   logIntegrityAction,
   integrityBanner,
   onQuestionIndexChange,
+  sectionTimers: initialSectionTimers,
+  startSectionAction,
+  followUpsEnabled = false,
+  followUps: initialFollowUps,
+  requestFollowUpAction,
 }: {
+  // Batch 47: follow-up questions on the candidate's own open answers.
+  followUpsEnabled?: boolean;
+  // Follow-ups already asked in this attempt, by question id.
+  followUps?: Record<string, string>;
+  requestFollowUpAction?: (questionId: string, answer: string) => Promise<string | null>;
+  // Batch 45: time limits per section, keyed by section id, with the start
+  // the server recorded. Absent or empty = no section limits.
+  sectionTimers?: Record<string, SectionTimer>;
+  // Records the first opening of a timed section on the server and returns
+  // its start (ms, server clock), or null when it could not be recorded.
+  startSectionAction?: (sectionId: string) => Promise<number | null>;
   caId: string;
   // Live integrity flags (Batch 31): sends each event to the server. Absent
   // in tests; the screen still warns the candidate.
@@ -178,7 +206,7 @@ export function AssessmentRunner({
   // inherits the page's own (English) lang, which is already correct.
   const contentLangAttr = contentLanguage && contentLanguage !== "en" ? { lang: contentLanguage } : {};
   const steps: Step[] = useMemo(
-    () => sections.flatMap((s, si) => s.questions.map((q) => ({ sectionTitle: s.title, sectionIndex: si, q }))),
+    () => sections.flatMap((s, si) => s.questions.map((q) => ({ sectionTitle: s.title, sectionIndex: si, sectionId: s.id, q }))),
     [sections]
   );
   const total = steps.length;
@@ -386,6 +414,7 @@ export function AssessmentRunner({
       submittedRef.current = true;
       const fd = new FormData();
       for (const s of steps) fd.set(`q_${s.q.id}`, answersRef.current[s.q.id] || "");
+      for (const [k, v] of Object.entries(answersRef.current)) if (k.startsWith(FOLLOW_UP_KEY_PREFIX)) fd.set(k, v || "");
       fd.set("submit_reason", reason);
       setSubmitError(null);
       // The draft stays on this device until the server confirms. The
@@ -453,12 +482,82 @@ export function AssessmentRunner({
     idxRef.current = idx;
     onQuestionIndexChange?.(idx);
   }, [idx, onQuestionIndexChange]);
+  /* Section timers (Batch 45): a timed section starts when the candidate
+     first opens one of its questions (recorded on the server) and locks on
+     this screen when its time is over. The overall deadline is unchanged. */
+  const [sectionTimers, setSectionTimers] = useState<Record<string, SectionTimer>>(initialSectionTimers ?? {});
+  const startingRef = useRef<Set<string>>(new Set());
+  const sectionOf = useMemo(() => new Map(steps.map((s) => [s.q.id, s.sectionId])), [steps]);
+  const sectionLocked = useCallback((sectionId: string) => isSectionLocked(sectionTimers[sectionId], nowMs), [sectionTimers, nowMs]);
+  const currentTimer = current ? sectionTimers[current.sectionId] : undefined;
+  const currentSectionLocked = !!current && sectionLocked(current.sectionId);
+  const answerLocked = tabLocked || currentSectionLocked;
+  const sectionSecs = sectionSecondsLeft(currentTimer, nowMs);
+  useEffect(() => {
+    if (!restored || !current || reviewing || tabLocked) return;
+    const t = sectionTimers[current.sectionId];
+    if (!t || t.startedAtMs !== null || startingRef.current.has(current.sectionId)) return;
+    const sid = current.sectionId;
+    startingRef.current.add(sid);
+    const localStart = Date.now() + clockOffsetRef.current;
+    const record = (at: number) => setSectionTimers((cur) => (cur[sid]?.startedAtMs != null ? cur : { ...cur, [sid]: { ...cur[sid], startedAtMs: at } }));
+    // The local start shows the clock at once; the server's start replaces it.
+    record(localStart);
+    if (startSectionAction) {
+      startSectionAction(sid)
+        .then((at) => {
+          if (typeof at === "number") setSectionTimers((cur) => ({ ...cur, [sid]: { ...cur[sid], startedAtMs: at } }));
+        })
+        .catch(() => {});
+    }
+  }, [current, restored, reviewing, tabLocked, sectionTimers, startSectionAction]);
+  // When the open question's section runs out, move to the next open one,
+  // or to the review screen when none is left.
+  useEffect(() => {
+    if (!currentSectionLocked || reviewing) return;
+    const next = nextOpenStep(steps, idx, sectionLocked);
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- moving on is the effect of the section closing
+    if (next === null) setReviewing(true);
+    else setIdx(next);
+  }, [currentSectionLocked, reviewing, steps, idx, sectionLocked]);
+
+  /* Follow-up questions (Batch 47): leaving a long enough open answer asks
+     the server for one follow-up about it; the first answer is then locked. */
+  const [followUps, setFollowUps] = useState<Record<string, string>>(initialFollowUps ?? {});
+  const [followUpLoading, setFollowUpLoading] = useState<string | null>(null);
+  const followUpsRef = useRef(followUps);
+  useEffect(() => {
+    followUpsRef.current = followUps;
+  }, [followUps]);
+  // Runs `then` (moving on) unless a follow-up was just added to this question.
+  const withFollowUp = useCallback(
+    (then: () => void) => {
+      if (!current || current.q.type === "mcq" || !followUpsEnabled || !requestFollowUpAction || followUps[current.q.id] || answerLocked) return then();
+      const text = answers[current.q.id] || "";
+      if (wordCount(text) < MIN_FOLLOW_UP_WORDS) return then();
+      const qid = current.q.id;
+      setFollowUpLoading(qid);
+      requestFollowUpAction(qid, text)
+        .then((prompt) => {
+          if (prompt) setFollowUps((f) => ({ ...f, [qid]: prompt }));
+          else then();
+        })
+        .catch(() => then())
+        .finally(() => setFollowUpLoading(null));
+    },
+    [current, followUpsEnabled, requestFollowUpAction, followUps, answerLocked, answers]
+  );
+
   const set = useCallback(
     (qid: string, val: string) => {
       if (tabLocked) return;
+      // The first answer is locked once its follow-up has been asked.
+      if (followUpsRef.current[qid]) return;
+      const sid = sectionOf.get(qid);
+      if (sid && isSectionLocked(sectionTimers[sid], Date.now() + clockOffsetRef.current)) return;
       setDraft((d) => ({ ...d, answers: { ...d.answers, [qid]: val } }));
     },
-    [tabLocked]
+    [tabLocked, sectionOf, sectionTimers]
   );
   const toggleFlag = useCallback(
     (qid: string) => {
@@ -824,6 +923,52 @@ export function AssessmentRunner({
               </button>
             </div>
 
+            {currentTimer && (
+              <p
+                className={`mb-4 rounded-card px-4 py-2.5 text-sm ${
+                  currentSectionLocked ? "bg-critical-soft text-foreground" : sectionSecs !== null && sectionSecs < LOW_TIME_SECONDS ? "bg-warning-soft text-foreground" : "bg-surface-sunken text-muted"
+                }`}
+                role="status"
+              >
+                {currentSectionLocked
+                  ? text.sectionTimeOver
+                  : sectionSecs !== null
+                    ? fillText(text.sectionTimeLeft, { time: formatClock(sectionSecs) })
+                    : fillText(text.sectionTimed, { n: Math.round(currentTimer.limitMs / 60_000) })}
+              </p>
+            )}
+
+            {current.q.caseFile && (
+              <section aria-label={text.caseLabel} className="mb-6 rounded-card border border-line bg-surface p-5">
+                <p className="mb-1 text-sm font-semibold text-muted">{text.caseLabel}</p>
+                {current.q.caseFile.title && (
+                  <p className="mb-2 text-base font-semibold text-foreground" {...contentLangAttr}>
+                    {current.q.caseFile.title}
+                  </p>
+                )}
+                <p className="whitespace-pre-line text-base leading-relaxed text-foreground" {...contentLangAttr}>
+                  {current.q.caseFile.body}
+                </p>
+                {steps
+                  .slice(0, idx + 1)
+                  .filter((s) => s.q.caseFile?.id === current.q.caseFile!.id && s.q.caseUpdate)
+                  .map((s, ui, all) => {
+                    const isNew = s.q.id === current.q.id;
+                    return (
+                      <div key={s.q.id} className={`mt-4 rounded-card px-4 py-3 ${isNew ? "bg-accent-soft ring-1 ring-brand" : "bg-surface-sunken"}`}>
+                        <p className="mb-1 text-sm font-semibold text-foreground">
+                          {fillText(text.caseUpdateLabel, { n: ui + 1 })}
+                          {isNew && all.length > 0 ? ` · ${text.caseNewInformation}` : ""}
+                        </p>
+                        <p className="whitespace-pre-line text-base leading-relaxed text-foreground" {...contentLangAttr}>
+                          {s.q.caseUpdate}
+                        </p>
+                      </div>
+                    );
+                  })}
+              </section>
+            )}
+
             <h2 className="mb-8 text-xl font-semibold leading-relaxed text-foreground" {...contentLangAttr}>
               {current.q.prompt}
             </h2>
@@ -834,7 +979,7 @@ export function AssessmentRunner({
                 options={current.q.options}
                 value={answers[current.q.id] || ""}
                 onChange={(next) => set(current.q.id, next)}
-                disabled={tabLocked}
+                disabled={answerLocked}
                 text={text}
                 contentLangAttr={contentLangAttr}
               />
@@ -845,7 +990,7 @@ export function AssessmentRunner({
                 options={current.q.options}
                 value={answers[current.q.id] || ""}
                 onChange={(next) => set(current.q.id, next)}
-                disabled={tabLocked}
+                disabled={answerLocked}
                 text={text}
                 contentLangAttr={contentLangAttr}
               />
@@ -857,7 +1002,7 @@ export function AssessmentRunner({
                     <label
                       key={opt.key}
                       className={`flex min-h-16 items-center gap-4 rounded-card border px-4 py-3.5 transition-colors has-[:focus-visible]:ring-[3px] has-[:focus-visible]:ring-accent ${
-                        tabLocked ? "cursor-not-allowed opacity-50" : "cursor-pointer"
+                        answerLocked ? "cursor-not-allowed opacity-50" : "cursor-pointer"
                       } ${selected ? "border-brand bg-accent-soft ring-1 ring-brand" : "border-line bg-surface hover:border-line-strong"}`}
                     >
                       <input
@@ -865,7 +1010,7 @@ export function AssessmentRunner({
                         name={`q_${current.q.id}`}
                         value={opt.key}
                         checked={selected}
-                        disabled={tabLocked}
+                        disabled={answerLocked}
                         onChange={() => set(current.q.id, opt.key)}
                         className="sr-only"
                       />
@@ -893,7 +1038,7 @@ export function AssessmentRunner({
                   id={`answer-${current.q.id}`}
                   value={answers[current.q.id] || ""}
                   onChange={(e) => set(current.q.id, e.target.value)}
-                  disabled={tabLocked}
+                  disabled={answerLocked}
                   rows={9}
                   placeholder={text.placeholder}
                   className="w-full resize-y rounded-card border border-line-control bg-surface px-4 py-3.5 text-base leading-relaxed text-foreground placeholder:text-muted focus:border-accent focus:outline-none focus:ring-[3px] focus:ring-accent disabled:cursor-not-allowed disabled:opacity-50"
@@ -901,6 +1046,32 @@ export function AssessmentRunner({
                 <p className="mt-2 text-sm tabular-nums text-muted">
                   {pluralText(lang, (answers[current.q.id] || "").trim().split(/\s+/).filter(Boolean).length, text.words)} {text.aim}
                 </p>
+                {followUpLoading === current.q.id && (
+                  <p className="mt-4 text-sm text-muted" role="status">
+                    {text.followUpPreparing}
+                  </p>
+                )}
+                {followUps[current.q.id] && (
+                  <div className="mt-6 rounded-card border border-brand bg-accent-soft p-4">
+                    <p className="text-sm font-semibold text-foreground">{text.followUpLabel}</p>
+                    <p className="mt-1 text-base leading-relaxed text-foreground" {...contentLangAttr}>
+                      {followUps[current.q.id]}
+                    </p>
+                    <p className="mt-1 text-sm text-muted">{text.followUpHint}</p>
+                    <label htmlFor={`followup-${current.q.id}`} className="sr-only">
+                      {text.followUpLabel}
+                    </label>
+                    <textarea
+                      id={`followup-${current.q.id}`}
+                      value={answers[followUpKey(current.q.id)] || ""}
+                      onChange={(e) => set(followUpKey(current.q.id), e.target.value)}
+                      disabled={answerLocked}
+                      rows={6}
+                      placeholder={text.followUpPlaceholder}
+                      className="mt-3 w-full resize-y rounded-card border border-line-control bg-surface px-4 py-3.5 text-base leading-relaxed text-foreground placeholder:text-muted focus:border-accent focus:outline-none focus:ring-[3px] focus:ring-accent disabled:cursor-not-allowed disabled:opacity-50"
+                    />
+                  </div>
+                )}
               </div>
             )}
           </div>
@@ -919,8 +1090,9 @@ export function AssessmentRunner({
             {idx < total - 1 ? (
               <button
                 type="button"
-                onClick={() => setIdx((i) => Math.min(total - 1, i + 1))}
-                className="inline-flex min-h-12 items-center gap-2 rounded-md bg-brand px-6 text-sm font-semibold text-on-primary transition-colors hover:bg-brand-hover"
+                onClick={() => withFollowUp(() => setIdx((i) => Math.min(total - 1, i + 1)))}
+                disabled={followUpLoading !== null}
+                className="inline-flex min-h-12 items-center gap-2 rounded-md bg-brand px-6 text-sm font-semibold text-on-primary transition-colors hover:bg-brand-hover disabled:opacity-60"
               >
                 {text.next}
                 <Icon name="arrowRight" className="h-4 w-4" />
@@ -928,8 +1100,9 @@ export function AssessmentRunner({
             ) : (
               <button
                 type="button"
-                onClick={() => setReviewing(true)}
-                className="inline-flex min-h-12 items-center gap-2 rounded-md bg-brand px-6 text-sm font-semibold text-on-primary transition-colors hover:bg-brand-hover"
+                onClick={() => withFollowUp(() => setReviewing(true))}
+                disabled={followUpLoading !== null}
+                className="inline-flex min-h-12 items-center gap-2 rounded-md bg-brand px-6 text-sm font-semibold text-on-primary transition-colors hover:bg-brand-hover disabled:opacity-60"
               >
                 {text.reviewAnswers}
                 <Icon name="checkCircle" className="h-4 w-4" />
