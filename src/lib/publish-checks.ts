@@ -7,6 +7,7 @@ import { answerKeyProblem } from "@/lib/answer-key";
 import { formatKeyProblem, responseFormatOf } from "@/lib/response-format";
 import { criticResultOf, flaggedCount } from "@/lib/critic";
 import { disputedCount, judgeResultOf } from "@/lib/judges";
+import type { KeyCheckSummary } from "@/lib/key-check";
 
 export type PublishCheck = { label: string; ok: boolean; blocking: boolean };
 
@@ -40,8 +41,12 @@ export function sectionMinimumProblems(sections: { title: string; competency_id:
     );
 }
 
-export function publishChecks(input: { sections: CheckSection[] }): PublishCheck[] {
-  const { sections } = input;
+export function publishChecks(input: {
+  sections: CheckSection[];
+  // The expert key check (Batch 42). `required` is the Super Admin setting.
+  keyCheck?: { summary: KeyCheckSummary; required: boolean };
+}): PublishCheck[] {
+  const { sections, keyCheck } = input;
   const questions = sections.flatMap((s) => s.questions);
   const questionCount = questions.length;
   const badMcq = questions.filter((q) => {
@@ -114,6 +119,18 @@ export function publishChecks(input: { sections: CheckSection[] }): PublishCheck
                 : `${disputed} question${disputed === 1 ? " is" : "s are"} marked "Judges disagree": most AI judges chose a different best answer than the key`,
             ok: disputed === 0,
             blocking: false,
+          },
+        ]
+      : []),
+    ...(keyCheck && keyCheck.summary.total > 0
+      ? [
+          {
+            label:
+              keyCheck.summary.accepted === keyCheck.summary.total
+                ? "Experts accepted the key of every multiple-choice question"
+                : `Expert key check: ${keyCheck.summary.accepted} of ${keyCheck.summary.total} keys accepted${keyCheck.summary.rejected > 0 ? `, ${keyCheck.summary.rejected} not accepted` : ""}${keyCheck.required ? " (required before publishing)" : ""}`,
+            ok: keyCheck.summary.accepted === keyCheck.summary.total,
+            blocking: keyCheck.required,
           },
         ]
       : []),

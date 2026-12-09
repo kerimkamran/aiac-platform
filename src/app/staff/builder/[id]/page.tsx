@@ -38,6 +38,7 @@ import type { KeyOption } from "@/lib/answer-key";
 import { criticResultOf, editedCount, flaggedCount } from "@/lib/critic";
 import { CriticBadge } from "./CriticBadge";
 import { JudgeBadge } from "./JudgeBadge";
+import { loadKeyCheck } from "@/lib/key-check-server";
 import { disputedCount, judgeResultOf } from "@/lib/judges";
 import { suggestedTimeMinutes, timedQuestionFromRow } from "@/lib/time-estimate";
 
@@ -150,6 +151,7 @@ export default async function BuilderDetailPage({
       competency_id: s.competency_id,
       questions: (s.questions || []) as unknown as CheckQuestion[],
     })),
+    keyCheck: (await loadKeyCheck(supabase, id, (sections || []).flatMap((s) => (s.questions || []) as unknown as Parameters<typeof loadKeyCheck>[2]))) ?? undefined,
   });
   // A hand-added question starts in the draft's own answer format (Batch 38).
   const addFormat = newQuestionFormat({
@@ -216,6 +218,13 @@ export default async function BuilderDetailPage({
             <SubmitButton pendingLabel="Restoring…">Restore this test</SubmitButton>
           </form>
         )}
+        <Link
+          href={`/staff/builder/${id}/key-check`}
+          className="inline-flex items-center gap-2 border border-line text-sm font-semibold px-4 py-2.5 rounded-xl text-foreground hover:border-accent hover:text-accent-dark transition-colors"
+        >
+          <Icon name="check" className="w-4 h-4" />
+          Expert key check
+        </Link>
         {assessment.status !== "draft" && (
           <Link
             href={`/staff/builder/${id}/stats`}

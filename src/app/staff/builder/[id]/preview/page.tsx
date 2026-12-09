@@ -7,6 +7,7 @@ import { PublishChecklist } from "../PublishChecklist";
 import { publishAssessment } from "../../actions";
 import { publishChecks, type CheckQuestion } from "@/lib/publish-checks";
 import { flaggedCount } from "@/lib/critic";
+import { loadKeyCheck } from "@/lib/key-check-server";
 import { disputedCount } from "@/lib/judges";
 import { RATING_VALUES, responseFormatOf } from "@/lib/response-format";
 import { en } from "@/i18n/en";
@@ -50,6 +51,7 @@ export default async function AssessmentPreviewPage({ params }: { params: Promis
       competency_id: s.competency_id,
       questions: (s.questions || []) as unknown as CheckQuestion[],
     })),
+    keyCheck: (await loadKeyCheck(supabase, id, (sections || []).flatMap((s) => (s.questions || []) as unknown as Parameters<typeof loadKeyCheck>[2]))) ?? undefined,
   });
 
   const flagged = flaggedCount((sections || []).flatMap((s) => (s.questions || []) as { quality?: unknown }[]));

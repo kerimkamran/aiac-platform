@@ -46,6 +46,7 @@ import {
   type EngineChoiceRow,
 } from "@/lib/critic";
 import type { ChunkHook, GeneratedQuestion } from "@/lib/generation";
+import { loadKeyCheck } from "@/lib/key-check-server";
 import { disputedCount, isKeyDisputed, judgeEngineOrder, judgeSummary, mergeJudgeStats, runJudgePass, type JudgeEngine, type JudgeStats } from "@/lib/judges";
 
 export type AssessmentPurpose = "hiring" | "promotion" | "development";
@@ -243,6 +244,21 @@ export async function publishAssessment(assessmentId: string, formData?: FormDat
   );
   if (problems.length > 0) {
     redirect(`/staff/builder/${assessmentId}?error=` + encodeURIComponent(problems.join(" ")));
+  }
+
+  // Expert key check (Batch 42): blocks only when the Super Admin requires it.
+  const keyCheck = await loadKeyCheck(
+    supabase,
+    assessmentId,
+    (sections || []).flatMap((s) => (s.questions || []) as unknown as Parameters<typeof loadKeyCheck>[2])
+  );
+  if (keyCheck?.required && keyCheck.summary.accepted < keyCheck.summary.total) {
+    redirect(
+      `/staff/builder/${assessmentId}?error=` +
+        encodeURIComponent(
+          `Experts have accepted ${keyCheck.summary.accepted} of ${keyCheck.summary.total} answer keys. The Super Admin requires every key to pass the expert key check before publishing.`
+        )
+    );
   }
 
   // Critic flags (Batch 39) do not block publishing, but the reviewer must
