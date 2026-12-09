@@ -5,6 +5,7 @@ import { redirect } from "next/navigation";
 import { createClient } from "@/lib/supabase/server";
 import { requireStaff } from "@/lib/authz";
 import { questionHash } from "@/lib/key-check";
+import { casesById, flatPrompt } from "@/lib/case-files";
 import type { KeyOption } from "@/lib/answer-key";
 
 // Saves the signed-in expert's blind answer for one multiple-choice item
@@ -19,12 +20,14 @@ export async function submitKeyReview(assessmentId: string, questionId: string, 
 
   const { data: question } = await supabase
     .from("questions")
-    .select("id, prompt, options, question_type, assessment_sections!inner(assessment_id)")
+    .select("*, assessment_sections!inner(assessment_id)")
     .eq("id", questionId)
     .eq("assessment_sections.assessment_id", assessmentId)
     .maybeSingle();
   if (!question || question.question_type !== "mcq") fail("That question isn't part of this test.");
   const options = ((question!.options || []) as KeyOption[]).map((o) => o.text);
+  const { data: caseRows } = await supabase.from("case_files").select("id, title, body").eq("assessment_id", assessmentId);
+  const cases = casesById(caseRows as never);
 
   const toIndex = (v: FormDataEntryValue | null): number | null => {
     const n = typeof v === "string" && v !== "" ? Number(v) : NaN;
@@ -44,7 +47,7 @@ export async function submitKeyReview(assessmentId: string, questionId: string, 
       best_index: best,
       worst_index: worst,
       comment,
-      question_hash: questionHash(String(question!.prompt ?? ""), options),
+      question_hash: questionHash(flatPrompt(question as { prompt: string; case_file_id?: string | null; case_update?: string | null }, cases), options),
     },
     { onConflict: "question_id,reviewer_id" }
   );

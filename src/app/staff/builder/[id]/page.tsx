@@ -10,6 +10,7 @@ import {
   updateAssessmentMeta,
   updateSectionTarget,
   updateSectionTimeLimit,
+  updateCaseFile,
   deleteSection,
   deleteQuestion,
   moveSection,
@@ -40,6 +41,7 @@ import type { KeyOption } from "@/lib/answer-key";
 import { criticResultOf, editedCount, flaggedCount } from "@/lib/critic";
 import { CriticBadge } from "./CriticBadge";
 import { JudgeBadge } from "./JudgeBadge";
+import { CaseFileBlock, type CaseFileRow } from "./CaseFileBlock";
 import { loadKeyCheck } from "@/lib/key-check-server";
 import { exposureCount, exposureState, retireAfterOf } from "@/lib/exposure";
 import { disputedCount, judgeResultOf } from "@/lib/judges";
@@ -128,6 +130,19 @@ export default async function BuilderDetailPage({
   ]);
 
   const compList = (competencies || []) as { id: string; name: string; category: string }[];
+  // Shared cases (Batch 46). Empty before migration 0039.
+  const { data: caseRows } = await supabase.from("case_files").select("id, title, body").eq("assessment_id", id);
+  const caseById = new Map(((caseRows || []) as CaseFileRow[]).map((c) => [c.id, c]));
+  const caseStage = new Map<string, number>();
+  const caseSeen = new Map<string, number>();
+  for (const s of sections || []) {
+    for (const q of ((s.questions || []) as { id: string; sequence: number | null; case_file_id?: string | null }[]).slice().sort((a, b) => (a.sequence ?? 0) - (b.sequence ?? 0))) {
+      if (!q.case_file_id) continue;
+      const n = (caseSeen.get(q.case_file_id) ?? 0) + 1;
+      caseSeen.set(q.case_file_id, n);
+      caseStage.set(q.id, n);
+    }
+  }
   // Batch 44: how many candidates have seen these items, against the limit.
   const { data: qualitySettings } = await supabase.from("app_settings").select("value").eq("key", "quality").maybeSingle();
   const retireAfter = retireAfterOf(qualitySettings?.value);
@@ -526,6 +541,20 @@ export default async function BuilderDetailPage({
                 <div className="space-y-3 mb-4">
                   {questions.map((q, qi) => (
                     <div key={q.id} className="border border-line rounded-xl px-4 py-3">
+                      {(() => {
+                        const cf = (q as { case_file_id?: string | null }).case_file_id;
+                        const c = cf ? caseById.get(cf) : undefined;
+                        return c ? (
+                          <CaseFileBlock
+                            caseFile={c}
+                            update={(q as { case_update?: string | null }).case_update}
+                            stage={caseStage.get(q.id) ?? 1}
+                            first={caseStage.get(q.id) === 1}
+                            editAction={updateCaseFile.bind(null, c.id, id)}
+                            locked={locked}
+                          />
+                        ) : null;
+                      })()}
                       <div className="flex items-start justify-between gap-3">
                         <p className="text-sm text-foreground">
                           <span className="text-muted font-semibold mr-1.5">{qi + 1}.</span>

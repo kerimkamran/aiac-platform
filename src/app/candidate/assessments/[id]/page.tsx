@@ -155,8 +155,10 @@ export default async function TakeAssessmentPage({ params }: { params: Promise<{
   // client-reachable table read), and this RPC's options are already
   // stripped of `correct` regardless of caller. See
   // supabase/migrations/0012_secure_mcq_scoring.sql.
-  const [{ data: runnerRows }, { data: proctoring }] = await Promise.all([
+  const [{ data: runnerRows }, { data: proctoring }, { data: caseRows }] = await Promise.all([
     supabase.rpc("get_runner_questions", { p_candidate_assessment_id: id }),
+    // Shared cases (Batch 46, 0039). A missing function means no cases.
+    supabase.rpc("get_runner_cases", { p_candidate_assessment_id: id }),
     supabase.from("proctoring_settings").select("camera_enabled, storage_backend").eq("assessment_id", ca.assessment_id).maybeSingle(),
   ]);
 
@@ -172,6 +174,12 @@ export default async function TakeAssessmentPage({ params }: { params: Promise<{
   };
 
   const rows = (runnerRows || []) as unknown as RunnerRow[];
+  const caseByQuestion = new Map(
+    ((caseRows || []) as { question_id: string; case_file_id: string; case_title: string | null; case_body: string; case_update: string | null }[]).map((c) => [
+      c.question_id,
+      { caseFile: { id: c.case_file_id, title: c.case_title ?? "", body: c.case_body }, caseUpdate: c.case_update },
+    ])
+  );
   const sectionOrder: string[] = [];
   const sectionMap = new Map<string, RunnerSection>();
   for (const r of rows) {
@@ -185,6 +193,7 @@ export default async function TakeAssessmentPage({ params }: { params: Promise<{
       prompt: r.prompt,
       options: r.options || [],
       format: responseFormatOf(r.response_format),
+      ...(caseByQuestion.get(r.question_id) ?? {}),
     });
   }
   const runnerSections: RunnerSection[] = sectionOrder.map((sid) => sectionMap.get(sid)!);

@@ -18,6 +18,7 @@ import {
   type KeyReview,
 } from "@/lib/key-check";
 import { submitKeyReview, withdrawKeyReview } from "./actions";
+import { casesById, flatPrompt } from "@/lib/case-files";
 import { addGoldExample } from "@/app/admin/expert-agent/actions";
 import { canManageEngines } from "@/lib/engine-rules";
 
@@ -64,19 +65,22 @@ export default async function KeyCheckPage({ params }: { params: Promise<{ id: s
   const { data: assessment } = await supabase.from("assessments").select("id, title, status").eq("id", id).maybeSingle();
   if (!assessment) notFound();
 
-  const [{ data: sections }, reviewsRead] = await Promise.all([
-    supabase.from("assessment_sections").select("id, title, sequence, questions(id, prompt, options, question_type, sequence)").eq("assessment_id", id).order("sequence"),
+  const [{ data: sections }, reviewsRead, { data: caseRows }] = await Promise.all([
+    supabase.from("assessment_sections").select("id, title, sequence, questions(*)").eq("assessment_id", id).order("sequence"),
     supabase.from("key_reviews").select("question_id, reviewer_id, best_index, worst_index, comment, question_hash").eq("assessment_id", id),
+    supabase.from("case_files").select("id, title, body").eq("assessment_id", id),
   ]);
+  const cases = casesById(caseRows as never);
   const missingTable = !!reviewsRead.error;
   const reviews = (reviewsRead.data || []) as (KeyReview & { question_id: string })[];
 
-  type Q = { id: string; prompt: string; options: KeyOption[] | null; question_type: string; sequence: number | null };
+  type Q = { id: string; prompt: string; options: KeyOption[] | null; question_type: string; sequence: number | null; case_file_id?: string | null; case_update?: string | null };
   const items = (sections || []).flatMap((s) =>
     ((s.questions || []) as unknown as Q[])
       .filter((q) => q.question_type === "mcq" && (q.options?.length ?? 0) >= 2)
       .sort((a, b) => (a.sequence ?? 0) - (b.sequence ?? 0))
-      .map((q) => ({ q, sectionTitle: s.title as string }))
+      // A linked question is shown and hashed with its case and stage update.
+      .map((q) => ({ q: { ...q, prompt: flatPrompt(q, cases) }, sectionTitle: s.title as string }))
   );
   const rows = items.map(({ q, sectionTitle }) => {
     const options = q.options || [];

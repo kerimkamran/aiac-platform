@@ -10,6 +10,7 @@ import { activateAgentVersion, saveAgentVersion } from "@/lib/expert-agent-serve
 import { MAX_ADDITIONS, addGold, removeGold, type GoldExample } from "@/lib/expert-agent";
 import { MAX_RETIRE_AFTER, MIN_RETIRE_AFTER } from "@/lib/exposure";
 import { isLevelKey } from "@/lib/levels";
+import { casesById, flatPrompt } from "@/lib/case-files";
 import type { KeyOption } from "@/lib/answer-key";
 
 // The Expert Agent is managed by the Super Admin only (quality standard
@@ -116,17 +117,19 @@ export async function addGoldExample(assessmentId: string, questionId: string) {
   const to = `/staff/builder/${assessmentId}/key-check`;
   const { data: q } = await supabase
     .from("questions")
-    .select("id, prompt, options, question_type, assessment_sections!inner(assessment_id, title, assessments!inner(target_level))")
+    .select("*, assessment_sections!inner(assessment_id, title, assessments!inner(target_level))")
     .eq("id", questionId)
     .eq("assessment_sections.assessment_id", assessmentId)
     .maybeSingle();
   if (!q || q.question_type !== "mcq") back("error", "That question isn't part of this test.", to);
+  const { data: caseRows } = await supabase.from("case_files").select("id, title, body").eq("assessment_id", assessmentId);
   const sec = (q as unknown as { assessment_sections: { title: string; assessments: { target_level: string | null } } }).assessment_sections;
   const example: GoldExample = {
     question_id: questionId,
     level: isLevelKey(sec?.assessments?.target_level) ? sec.assessments.target_level : null,
     competency: sec?.title ?? "",
-    prompt: String(q!.prompt ?? ""),
+    // A gold example carries its whole case (Batch 46).
+    prompt: flatPrompt(q as { prompt: string; case_file_id?: string | null; case_update?: string | null }, casesById(caseRows as never)),
     options: ((q!.options || []) as KeyOption[]).map((o) => ({
       text: o.text,
       score: typeof o.score === "number" ? o.score : o.correct ? 100 : 0,

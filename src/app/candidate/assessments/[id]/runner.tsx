@@ -21,7 +21,17 @@ export type RunnerSection = {
   title: string;
   // format: the answer format of a multiple-choice question (Batch 38).
   // Missing = "single". The runner never sees the answer key.
-  questions: { id: string; type: string; prompt: string; options: { key: string; text: string }[]; format?: ResponseFormat }[];
+  // caseFile / caseUpdate (Batch 46): the shared case this question follows,
+  // and the new information its stage reveals.
+  questions: {
+    id: string;
+    type: string;
+    prompt: string;
+    options: { key: string; text: string }[];
+    format?: ResponseFormat;
+    caseFile?: { id: string; title: string; body: string };
+    caseUpdate?: string | null;
+  }[];
 };
 
 /** Whether a question counts as answered: a complete multiple-choice answer for its format, or any written text. */
@@ -887,6 +897,37 @@ export function AssessmentRunner({
                     ? fillText(text.sectionTimeLeft, { time: formatClock(sectionSecs) })
                     : fillText(text.sectionTimed, { n: Math.round(currentTimer.limitMs / 60_000) })}
               </p>
+            )}
+
+            {current.q.caseFile && (
+              <section aria-label={text.caseLabel} className="mb-6 rounded-card border border-line bg-surface p-5">
+                <p className="mb-1 text-sm font-semibold text-muted">{text.caseLabel}</p>
+                {current.q.caseFile.title && (
+                  <p className="mb-2 text-base font-semibold text-foreground" {...contentLangAttr}>
+                    {current.q.caseFile.title}
+                  </p>
+                )}
+                <p className="whitespace-pre-line text-base leading-relaxed text-foreground" {...contentLangAttr}>
+                  {current.q.caseFile.body}
+                </p>
+                {steps
+                  .slice(0, idx + 1)
+                  .filter((s) => s.q.caseFile?.id === current.q.caseFile!.id && s.q.caseUpdate)
+                  .map((s, ui, all) => {
+                    const isNew = s.q.id === current.q.id;
+                    return (
+                      <div key={s.q.id} className={`mt-4 rounded-card px-4 py-3 ${isNew ? "bg-accent-soft ring-1 ring-brand" : "bg-surface-sunken"}`}>
+                        <p className="mb-1 text-sm font-semibold text-foreground">
+                          {fillText(text.caseUpdateLabel, { n: ui + 1 })}
+                          {isNew && all.length > 0 ? ` · ${text.caseNewInformation}` : ""}
+                        </p>
+                        <p className="whitespace-pre-line text-base leading-relaxed text-foreground" {...contentLangAttr}>
+                          {s.q.caseUpdate}
+                        </p>
+                      </div>
+                    );
+                  })}
+              </section>
             )}
 
             <h2 className="mb-8 text-xl font-semibold leading-relaxed text-foreground" {...contentLangAttr}>

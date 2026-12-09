@@ -52,6 +52,7 @@ import {
 } from "@/lib/critic";
 import type { ChunkHook, GeneratedQuestion } from "@/lib/generation";
 import { loadKeyCheck } from "@/lib/key-check-server";
+import { flatPrompt } from "@/lib/case-files";
 import { loadActiveAgent } from "@/lib/expert-agent-server";
 import { disputedCount, isKeyDisputed, judgeEngineOrder, judgeSummary, mergeJudgeStats, runJudgePass, type JudgeEngine, type JudgeStats } from "@/lib/judges";
 
@@ -126,14 +127,29 @@ async function insertQuestionRows(supabase: Db, rows: Record<string, unknown>[])
   return writeWithOptionalColumns(rows, OPTIONAL_COLUMNS.questions, (v) => supabase.from("questions").insert(v));
 }
 
+// Shared cases of a test (Batch 46), by id. Empty before migration 0039.
+async function loadCases(supabase: Db, assessmentId: string): Promise<Map<string, { title: string; body: string }>> {
+  const { data } = await supabase.from("case_files").select("id, title, body").eq("assessment_id", assessmentId);
+  return new Map(((data || []) as { id: string; title: string; body: string }[]).map((c) => [c.id, { title: c.title, body: c.body }]));
+}
+
+
 // Batch 40: the suggested time for a test, from its current questions.
 async function loadSuggestedTime(supabase: Db, assessmentId: string) {
-  const [{ data: assessment }, { data: sections }] = await Promise.all([
+  const [{ data: assessment }, { data: sections }, { data: cases }] = await Promise.all([
     supabase.from("assessments").select("*").eq("id", assessmentId).maybeSingle(),
     supabase.from("assessment_sections").select("questions(*)").eq("assessment_id", assessmentId),
+    // Batch 46: a linked question is read with its case. Empty before 0039.
+    supabase.from("case_files").select("id, title, body").eq("assessment_id", assessmentId),
   ]);
   const level = isLevelKey(assessment?.target_level) ? (assessment!.target_level as LevelKey) : null;
-  const questions = (sections || []).flatMap((s) => ((s.questions || []) as Parameters<typeof timedQuestionFromRow>[0][]).map(timedQuestionFromRow));
+  const caseBody = new Map(((cases || []) as { id: string; title: string; body: string }[]).map((c) => [c.id, `${c.title}\n\n${c.body}`]));
+  const questions = (sections || []).flatMap((s) =>
+    ((s.questions || []) as (Parameters<typeof timedQuestionFromRow>[0] & { case_file_id?: string | null; case_update?: string | null })[]).map((q) => {
+      const body = q.case_file_id ? caseBody.get(q.case_file_id) : undefined;
+      return timedQuestionFromRow(body ? { ...q, prompt: [body, q.case_update, q.prompt].filter(Boolean).join("\n\n") } : q);
+    })
+  );
   return { assessment: assessment as Record<string, unknown> | null, suggestion: suggestedTimeMinutes(questions, level), questionCount: questions.length };
 }
 
@@ -636,7 +652,11 @@ async function insertGeneratedAssessment(
 
   // Reading time plus thinking time per answer format (Batch 40). The draft
   // follows this suggestion until a reviewer sets the limit by hand.
-  const timeLimitMinutes = suggestedTimeMinutes(params.generated.sections.flatMap((s) => s.questions), params.level);
+  // A question that follows a shared case is timed with the case it is read with.
+  const timeLimitMinutes = suggestedTimeMinutes(
+    params.generated.sections.flatMap((s) => s.questions.map((q) => (q.caseContext ? { ...q, prompt: `${q.caseContext}\n\n${q.prompt}` } : q))),
+    params.level
+  );
   const passMark = LEVELS[params.level].passMark;
 
   const { data: assessment, error } = await insertAssessmentRow(supabase, {
@@ -683,6 +703,20 @@ async function insertGeneratedAssessment(
       throw new Error(sectionsError?.message || "Failed to create the assessment's sections.");
     }
 
+    // Shared case files (Batch 46). Without migration 0039 the case text is
+    // put into each linked question's prompt instead, so nothing is lost.
+    const caseDrafts = [...new Map(
+      params.generated.sections.flatMap((s) => s.questions).flatMap((q) => (q.caseFile ? [[q.caseFile.key, q.caseFile] as const] : []))
+    ).values()];
+    const caseIds = new Map<string, string>();
+    if (caseDrafts.length > 0) {
+      const { data: cases, error: casesError } = await supabase
+        .from("case_files")
+        .insert(caseDrafts.map((c) => ({ assessment_id: assessment.id, title: c.title, body: c.body })))
+        .select("id");
+      if (!casesError && cases && cases.length === caseDrafts.length) caseDrafts.forEach((c, i) => caseIds.set(c.key, cases[i].id as string));
+    }
+
     const questionRowsToInsert = params.generated.sections.flatMap((section, i) => {
       const comp = params.competencies.find((c) => c.code === section.competencyCode);
       const sectionId = insertedSections[i]?.id;
@@ -692,10 +726,11 @@ async function insertGeneratedAssessment(
           q.type === "mcq" && q.options
             ? toStoredOptions(q.options)
             : null;
+        const caseId = q.caseFile ? caseIds.get(q.caseFile.key) : undefined;
         return {
           section_id: sectionId,
           question_type: q.type,
-          prompt: q.prompt,
+          prompt: q.caseFile && !caseId && q.caseContext ? `${q.caseContext}\n\n${q.prompt}` : q.prompt,
           options,
           competency_id: comp?.id || null,
           weight: 1,
@@ -703,6 +738,7 @@ async function insertGeneratedAssessment(
           response_format: q.type === "mcq" ? responseFormatOf(q.format) : "single",
           // Critic result (Batch 39), staff only.
           quality: q.quality ?? null,
+          ...(caseId ? { case_file_id: caseId, case_update: q.caseUpdate ?? null } : {}),
         };
       });
     });
@@ -1274,6 +1310,19 @@ export async function duplicateAssessment(assessmentId: string) {
     redirect(`/staff/builder/${assessmentId}?error=` + encodeURIComponent(`The copy was not made (${reason}). Nothing was changed.`));
   }
 
+  // Shared cases (Batch 46) are copied first, so the questions can point at
+  // the copies. Old id -> new id.
+  const srcCases = await loadCases(supabase, assessmentId);
+  const caseCopy = new Map<string, string>();
+  if (srcCases.size > 0) {
+    const entries = [...srcCases.entries()];
+    const { data: newCases } = await supabase
+      .from("case_files")
+      .insert(entries.map(([, c]) => ({ assessment_id: created.id, title: c.title, body: c.body })))
+      .select("id");
+    if (newCases && newCases.length === entries.length) entries.forEach(([oldId], i) => caseCopy.set(oldId, newCases[i].id as string));
+  }
+
   for (const s of sections || []) {
     const { data: newSection, error: sErr } = await supabase
       .from("assessment_sections")
@@ -1297,10 +1346,14 @@ export async function duplicateAssessment(assessmentId: string) {
       sequence: number;
       response_format?: string | null;
       quality?: unknown;
+      case_file_id?: string | null;
+      case_update?: string | null;
     }[]).map((q) => ({
       section_id: newSection.id,
       question_type: q.question_type,
-      prompt: q.prompt,
+      // A shared case is copied with the test; if that failed, its text goes into the prompt.
+      prompt: q.case_file_id && !caseCopy.has(q.case_file_id) ? flatPrompt(q, srcCases) : q.prompt,
+      ...(q.case_file_id && caseCopy.has(q.case_file_id) ? { case_file_id: caseCopy.get(q.case_file_id), case_update: q.case_update ?? null } : {}),
       options: q.options,
       competency_id: q.competency_id,
       weight: q.weight,
@@ -1541,7 +1594,8 @@ export async function regenerateOneQuestion(questionId: string, assessmentId: st
     const { error } = await updateQuestionRow(
       supabase,
       question!.id,
-      { prompt: replaced.prompt, options: newOptions },
+      // A replacement is a standalone question with its own case (Batch 46).
+      { prompt: replaced.prompt, options: newOptions, ...((question as { case_file_id?: string | null }).case_file_id ? { case_file_id: null, case_update: null } : {}) },
       "quality" in (question as object) || replaced.quality ? replaced.quality ?? null : undefined
     );
     if (error) throw new Error(error.message);
@@ -1618,13 +1672,17 @@ export async function createTranslatedVersion(assessmentId: string, formData: Fo
     quality?: unknown;
   };
 
+  // A translation does not keep shared cases: each linked question takes its
+  // case and stage update into its own prompt first (Batch 46).
+  const cases = await loadCases(supabase, assessmentId);
   const items: TranslationItem[] = [];
   for (const s of sectionList) {
-    for (const q of (s.questions || []) as unknown as SrcQuestion[]) {
-      items.push({ id: q.id, prompt: q.prompt, options: (q.options || []).map((o) => o.text) });
+    for (const q of (s.questions || []) as unknown as (SrcQuestion & { case_file_id?: string | null; case_update?: string | null })[]) {
+      items.push({ id: q.id, prompt: flatPrompt(q, cases), options: (q.options || []).map((o) => o.text) });
     }
   }
   if (items.length === 0) fail("There are no questions to translate yet.");
+  const sourcePrompt = new Map(items.map((i) => [i.id, i.prompt]));
 
   const engineKey = chooseEngine(src!.engine, policy.defaultEngine);
   let engine: LoadedEngine;
@@ -1717,7 +1775,7 @@ export async function createTranslatedVersion(assessmentId: string, formData: Fo
         return {
           section_id: newSections[i].id,
           question_type: q.question_type,
-          prompt: t?.prompt ?? q.prompt,
+          prompt: t?.prompt ?? sourcePrompt.get(q.id) ?? q.prompt,
           options,
           competency_id: q.competency_id,
           weight: q.weight,
@@ -1798,11 +1856,13 @@ export async function createParallelVersion(assessmentId: string) {
     competency_id: string | null;
     response_format?: string | null;
   };
+  // Shared cases are rewritten with each linked question (Batch 46).
+  const cases = await loadCases(supabase, assessmentId);
   const groups: ParallelItem[][] = sectionList
     .map((s) =>
-      ((s.questions || []) as unknown as SrcQuestion[]).map((q) => ({
+      ((s.questions || []) as unknown as (SrcQuestion & { case_file_id?: string | null; case_update?: string | null })[]).map((q) => ({
         id: q.id,
-        prompt: q.prompt,
+        prompt: flatPrompt(q, cases),
         options: (q.options || []).map((o) => ({
           text: o.text,
           score: typeof o.score === "number" ? o.score : o.correct ? 100 : 0,
@@ -1903,7 +1963,7 @@ export async function createParallelVersion(assessmentId: string) {
         return {
           section_id: newSections[i].id,
           question_type: q.question_type,
-          prompt: t?.prompt ?? q.prompt,
+          prompt: t?.prompt ?? flatPrompt(q as SrcQuestion & { case_file_id?: string | null; case_update?: string | null }, cases),
           options,
           competency_id: q.competency_id,
           weight: q.weight,
@@ -1940,4 +2000,31 @@ export async function createParallelVersion(assessmentId: string) {
         `Parallel version created: ${changed} of ${total} questions rewritten${kept > 0 ? `, ${kept} kept as they were (rewrite them by hand or regenerate)` : ""}. Review every question and run the expert key check before publishing.`
       )
   );
+}
+
+// Edits a shared case's title and text (Batch 46). The database refuses once
+// candidates have started (case_files_lock_guard, 0039). Answers of the
+// expert key check for its questions no longer count after a change, since
+// the wording the experts saw is gone: the key check hashes the prompt, so a
+// case change is recorded as an edit of each linked question's critic and
+// judge results.
+export async function updateCaseFile(caseFileId: string, assessmentId: string, formData: FormData) {
+  await requireStaff();
+  const supabase = await createClient();
+  const back = `/staff/builder/${assessmentId}`;
+  const title = String(formData.get("case_title") ?? "").trim().slice(0, 200);
+  const body = String(formData.get("case_body") ?? "").trim();
+  if (body.length < 20 || body.length > 6000) redirect(`${back}?error=` + encodeURIComponent("The case text must be 20 to 6,000 characters."));
+  const { error } = await supabase.from("case_files").update({ title, body }).eq("id", caseFileId).eq("assessment_id", assessmentId);
+  if (error) redirect(`${back}?error=` + encodeURIComponent(error.message));
+  // The critic and judges read the case with each question, so their results
+  // describe the old wording now.
+  const { data: linked } = await supabase.from("questions").select("id, quality").eq("case_file_id", caseFileId);
+  for (const q of (linked || []) as { id: string; quality: unknown }[]) {
+    const next = q.quality ? qualityAfterEdit(q.quality, true) : null;
+    if (next) await supabase.from("questions").update({ quality: next }).eq("id", q.id);
+  }
+  await syncSuggestedTime(supabase, assessmentId);
+  revalidatePath(back);
+  redirect(`${back}?added=` + encodeURIComponent("Case saved. Check its questions and run the expert key check again."));
 }
